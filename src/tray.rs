@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
-use crate::shared::Shared;
+use akp_core::Shared;
 
 const WINDOW_CLASS: PCWSTR = w!("AkpDeck.Tray");
 /// Сообщение от значка: в `lparam` событие мыши.
@@ -31,9 +31,15 @@ const ICON_ID: u32 = 1;
 const MENU_QUIT: usize = 1;
 
 static SHARED: OnceLock<Arc<Mutex<Shared>>> = OnceLock::new();
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static ICON: OnceLock<isize> = OnceLock::new();
 /// Сообщение «TaskbarCreated»: после перезапуска проводника значок добавляется заново.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Будит цикл окна, когда трей просит показать его или выйти.
+pub fn set_wake(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
+}
 
 /// Запускает поток значка. `rgba` - квадратная картинка `size` x `size`.
 pub fn start(shared: Arc<Mutex<Shared>>, rgba: Vec<u8>, size: u32) -> Result<()> {
@@ -162,17 +168,16 @@ fn request(show: bool, quit: bool) {
     let Some(shared) = SHARED.get() else {
         return;
     };
-    let ctx = {
+    {
         let mut state = match shared.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
         state.tray_show |= show;
         state.tray_quit |= quit;
-        state.egui_ctx.clone()
-    };
-    if let Some(ctx) = ctx {
-        ctx.request_repaint();
+    }
+    if let Some(wake) = WAKE.get() {
+        wake();
     }
 }
 

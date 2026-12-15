@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use image::RgbaImage;
 
 use crate::config::Config;
-use crate::monitor::Snapshot;
+use crate::snapshot::Snapshot;
 
 const LOG_CAPACITY: usize = 100;
 
@@ -72,8 +72,6 @@ pub struct Shared {
     pub tray_show: bool,
     /// Трей просит завершить приложение. Окно сбрасывает флаг.
     pub tray_quit: bool,
-    /// Контекст окна: трей будит через него скрытое окно.
-    pub egui_ctx: Option<eframe::egui::Context>,
 }
 
 impl Default for Shared {
@@ -93,7 +91,6 @@ impl Default for Shared {
             hide_to_tray: false,
             tray_show: false,
             tray_quit: false,
-            egui_ctx: None,
         }
     }
 }

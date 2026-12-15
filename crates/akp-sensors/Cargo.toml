@@ -1,0 +1,15 @@
+[package]
+name = "akp-sensors"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+akp-core = { path = "../akp-core" }
+anyhow.workspace = true
+chrono.workspace = true
+hidapi.workspace = true
+nvml-wrapper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+windows.workspace = true

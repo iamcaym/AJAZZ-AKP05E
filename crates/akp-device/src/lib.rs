@@ -2,8 +2,8 @@
 //!
 //! Карта протокола снята с живой платы (см. CHRONOLOGY.md, раздел 4).
 //! Все входные пакеты начинаются с `ACK\0\0OK`; код события — в байте 9,
-//! состояние — в байте 10. Пакет-подтверждение загрузки картинки — 7 байт,
-//! у него байт 9 равен нулю и отбрасывается.
+//! состояние — в байте 10. Подтверждение загрузки картинки тоже с нулевым
+//! байтом 9, но без координаты. Тап зоны приходит кадром отпускания.
 
 use anyhow::{anyhow, Result};
 use mirajazz::device::{list_devices, Device, DeviceQuery};
@@ -116,13 +116,35 @@ pub fn parse(buf: &[u8]) -> Option<DeckEvent> {
         // На AKP05E байты свайпа зеркальны относительно «физического» направления.
         0x38 => Some(DeckEvent::Swipe { left: false }),
         0x39 => Some(DeckEvent::Swipe { left: true }),
-        // Тап по зонам стрипа (часть прошивок Stream Dock-совместимых панелей).
-        0x3A if state != 0 => Some(DeckEvent::TouchTap { zone: 1 }),
-        0x3B if state != 0 => Some(DeckEvent::TouchTap { zone: 2 }),
-        0x3C if state != 0 => Some(DeckEvent::TouchTap { zone: 3 }),
-        0x3D if state != 0 => Some(DeckEvent::TouchTap { zone: 4 }),
+        // Завершённый тап приходит кадром отпускания (state = 0). Кадр state = 1
+        // это только касание, действие на нём не выполняется.
+        0x40 if state == 0 => Some(DeckEvent::TouchTap { zone: 1 }),
+        0x41 if state == 0 => Some(DeckEvent::TouchTap { zone: 2 }),
+        0x42 if state == 0 => Some(DeckEvent::TouchTap { zone: 3 }),
+        0x43 if state == 0 => Some(DeckEvent::TouchTap { zone: 4 }),
+        // Часть прошивок вместо кода зоны шлёт 0x00 и координату X.
+        0x00 if state == 0 => touch_from_x(buf),
         _ => None,
     }
+}
+
+/// Кадр отпускания без кода зоны: X в байтах 11..12, big-endian.
+fn touch_from_x(buf: &[u8]) -> Option<DeckEvent> {
+    if !buf.starts_with(b"ACK\0\0OK\0\0") {
+        return None;
+    }
+    let x = u16::from_be_bytes([*buf.get(11)?, *buf.get(12)?]);
+    if buf.get(13..).is_some_and(|rest| rest.iter().any(|&byte| byte != 0)) {
+        return None;
+    }
+    let zone = match x {
+        5..=181 => 1,
+        204..=380 => 2,
+        403..=579 => 3,
+        602..=778 => 4,
+        _ => return None,
+    };
+    Some(DeckEvent::TouchTap { zone })
 }
 
 /// Краткое описание сырого пакета для отладки неизвестных кодов.
@@ -223,4 +245,31 @@ fn parse_hex_u16(raw: Option<&str>) -> Option<u16> {
     u16::from_str_radix(cleaned, 16)
         .ok()
         .or_else(|| raw.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(bytes: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf
+    }
+
+    #[test]
+    fn tap_is_the_release_frame() {
+        let down = report(b"ACK\0\0OK\0\0\x40\x01");
+        assert!(parse(&down).is_none());
+        let up = report(b"ACK\0\0OK\0\0\x42\x00");
+        assert_eq!(parse(&up), Some(DeckEvent::TouchTap { zone: 3 }));
+    }
+
+    #[test]
+    fn tap_without_zone_code_uses_x() {
+        let mut bytes = b"ACK\0\0OK\0\0\0\0".to_vec();
+        bytes.extend(500u16.to_be_bytes());
+        assert_eq!(parse(&report(&bytes)), Some(DeckEvent::TouchTap { zone: 3 }));
+        assert!(parse(&report(b"ACK\0\0OK\0\0\0\0\0\0")).is_none());
+    }
 }

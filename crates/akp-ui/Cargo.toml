@@ -1,0 +1,10 @@
+[package]
+name = "akp-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+akp-core = { path = "../akp-core" }
+akp-render = { path = "../akp-render" }
+eframe.workspace = true
+image.workspace = true

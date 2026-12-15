@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use hidapi::{DeviceInfo, HidApi};
 
+use akp_core::{BatteryDevice, BatteryKind};
+
 /// Известные VID:PID с протоколом Aurora feature 0x83 (интерфейс 2, usage 0xFFFF).
 const AURORA_DEVICES: &[(u16, u16)] = &[
     (0x373E, 0x001E), // Lamzu Maya X dongle
@@ -33,33 +35,6 @@ const DUALSENSE_PID: u16 = 0x0CE6;
 const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
 
 const CACHE_TTL: Duration = Duration::from_secs(8);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BatteryKind {
-    Mouse,
-    Controller,
-    Bluetooth,
-}
-
-impl BatteryKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Mouse => "Мышь / донгл",
-            Self::Controller => "Геймпад",
-            Self::Bluetooth => "Bluetooth",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct BatteryDevice {
-    pub id: String,
-    pub name: String,
-    pub kind: BatteryKind,
-    pub percent: Option<u8>,
-    pub charging: bool,
-    pub connected: bool,
-}
 
 struct Cache {
     at: Instant,

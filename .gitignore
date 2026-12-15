@@ -1,6 +1,8 @@
 # Сборка
 /target/
 /target-*/
+web/node_modules/
+web/dist/
 **/*.rs.bk
 
 # Локальные бинарники и артефакты в корне

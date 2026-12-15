@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use image::RgbaImage;
+use image::{ImageEncoder, RgbaImage};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
@@ -35,14 +35,12 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use crate::shared::{AudioState, SessionInfo};
+use akp_core::{AudioState, SessionInfo};
 
 /// Как часто перечитываем микшер.
 const POLL: Duration = Duration::from_secs(1);
-/// Ограничение на разумный размер иконки, чтобы не выделять память зря.
-const MAX_ICON: i32 = 512;
 
 enum Cmd {
     SetVolume { app: String, volume: i32 },
@@ -234,10 +232,8 @@ fn apply(mixer: &Mixer, state: &Arc<Mutex<Arc<AudioState>>>, cmd: Cmd) {
             if already {
                 return;
             }
-            if let Some(icon) = load_icon(&path) {
-                if let Ok(mut state) = state.lock() {
-                    Arc::make_mut(&mut state).icons.insert(app, Arc::new(icon));
-                }
+            if let Some(icon) = load_cached(&app).or_else(|| load_icon(&path)) {
+                remember_icon(state, app, icon);
             }
         }
     }
@@ -291,6 +287,7 @@ fn poll(mixer: &Mixer, state: &Arc<Mutex<Arc<AudioState>>>) {
     if let Ok(mut state) = state.lock() {
         let state = Arc::make_mut(&mut state);
         for (app, icon) in loaded {
+            store_icon(&app, &icon);
             state.icons.entry(app).or_insert(icon);
         }
         state.sessions = sessions;
@@ -475,6 +472,73 @@ fn app_key(path: &str, pid: u32) -> (String, String) {
 // Иконки приложений
 // ---------------------------------------------------------------------------
 
+fn icon_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    Some(std::path::PathBuf::from(base).join("akp-deck").join("icons"))
+}
+
+fn safe_icon_name(app: &str) -> Option<String> {
+    let app = app.trim();
+    if app.is_empty() || app.contains('/') || app.contains('\\') || app.contains("..") {
+        return None;
+    }
+    Some(format!("{app}.png"))
+}
+
+fn image_visible(image: &RgbaImage) -> bool {
+    image.pixels().any(|pixel| pixel[3] > 20)
+}
+
+fn load_cached(app: &str) -> Option<RgbaImage> {
+    let path = icon_dir()?.join(safe_icon_name(app)?);
+    let image = image::open(&path).ok()?.to_rgba8();
+    if image_visible(&image) {
+        return Some(image);
+    }
+    let _ = std::fs::remove_file(path);
+    None
+}
+
+fn store_icon(app: &str, image: &RgbaImage) {
+    let Some(dir) = icon_dir() else { return };
+    let Some(name) = safe_icon_name(app) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = image.save(dir.join(name));
+}
+
+fn remember_icon(state: &Arc<Mutex<Arc<AudioState>>>, app: String, image: RgbaImage) {
+    store_icon(&app, &image);
+    if let Ok(mut state) = state.lock() {
+        Arc::make_mut(&mut state).icons.insert(app, Arc::new(image));
+    }
+}
+
+fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(bytes)
+}
+
+/// PNG иконки микшера: из памяти, иначе из кэша на диске.
+pub fn icon_png(state: &Arc<Mutex<Arc<AudioState>>>, app: &str) -> Option<Vec<u8>> {
+    if let Ok(guard) = state.lock() {
+        if let Some(image) = guard.icons.get(app) {
+            if image_visible(image) {
+                return encode_png(image);
+            }
+        }
+    }
+    encode_png(&load_cached(app)?)
+}
+
 fn load_icon(path: &str) -> Option<RgbaImage> {
     if path.is_empty() {
         return None;
@@ -501,98 +565,51 @@ fn load_icon(path: &str) -> Option<RgbaImage> {
 }
 
 unsafe fn icon_to_rgba(icon: HICON) -> Option<RgbaImage> {
-    let mut info = ICONINFO::default();
-    if GetIconInfo(icon, &mut info).is_err() {
+    const SIZE: i32 = 64;
+    let screen = GetDC(None);
+    if screen.is_invalid() {
         return None;
     }
-
-    let image = color_bitmap_to_rgba(info.hbmColor, info.hbmMask);
-
-    if !info.hbmColor.is_invalid() {
-        let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-    }
-    if !info.hbmMask.is_invalid() {
-        let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
-    }
-
-    image
-}
-
-unsafe fn color_bitmap_to_rgba(color: HBITMAP, mask: HBITMAP) -> Option<RgbaImage> {
-    if color.is_invalid() {
+    let info = bitmap_info(SIZE, -SIZE);
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let color = match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(color) => color,
+        Err(_) => {
+            ReleaseDC(None, screen);
+            return None;
+        }
+    };
+    let dc = CreateCompatibleDC(Some(screen));
+    if dc.is_invalid() {
+        let _ = DeleteObject(color.into());
+        ReleaseDC(None, screen);
         return None;
     }
-
-    let mut bitmap = BITMAP::default();
-    let got = GetObjectW(
-        HGDIOBJ(color.0),
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bitmap as *mut _ as *mut _),
-    );
-    if got == 0 {
+    let previous = SelectObject(dc, color.into());
+    let drawn = DrawIconEx(dc, 0, 0, icon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok();
+    SelectObject(dc, previous);
+    let mut pixels = if bits.is_null() {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(bits as *const u8, (SIZE * SIZE * 4) as usize).to_vec()
+    };
+    let _ = DeleteDC(dc);
+    let _ = DeleteObject(color.into());
+    ReleaseDC(None, screen);
+    if !drawn || pixels.len() != (SIZE * SIZE * 4) as usize {
         return None;
     }
-
-    let width = bitmap.bmWidth;
-    let height = bitmap.bmHeight;
-    if width <= 0 || height <= 0 || width > MAX_ICON || height > MAX_ICON {
-        return None;
-    }
-
-    let hdc = GetDC(None);
-    if hdc.is_invalid() {
-        return None;
-    }
-
-    let mut header = bitmap_info(width, -height);
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let lines = GetDIBits(
-        hdc,
-        color,
-        0,
-        height as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut header,
-        DIB_RGB_COLORS,
-    );
-    if lines == 0 {
-        ReleaseDC(None, hdc);
-        return None;
-    }
-
-    // GDI отдаёт BGRA; заодно проверяем, есть ли вообще альфа-канал.
-    let mut has_alpha = false;
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
-        if pixel[3] != 0 {
-            has_alpha = true;
+        let alpha = pixel[3];
+        if alpha > 0 && alpha < 255 {
+            for channel in 0..3 {
+                pixel[channel] = ((pixel[channel] as u16 * 255) / alpha as u16).min(255) as u8;
+            }
         }
     }
-
-    // Старые иконки без альфы используют AND-маску: белое — прозрачное.
-    if !has_alpha && !mask.is_invalid() {
-        let mut mask_header = bitmap_info(width, -height);
-        let mut mask_pixels = vec![0u8; (width * height * 4) as usize];
-        let mask_lines = GetDIBits(
-            hdc,
-            mask,
-            0,
-            height as u32,
-            Some(mask_pixels.as_mut_ptr() as *mut _),
-            &mut mask_header,
-            DIB_RGB_COLORS,
-        );
-        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-            pixel[3] = if mask_lines != 0 && mask_pixels[index * 4] > 127 {
-                0
-            } else {
-                255
-            };
-        }
-    }
-
-    ReleaseDC(None, hdc);
-    RgbaImage::from_raw(width as u32, height as u32, pixels)
+    let image = RgbaImage::from_raw(SIZE as u32, SIZE as u32, pixels)?;
+    image_visible(&image).then_some(image)
 }
 
 fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {

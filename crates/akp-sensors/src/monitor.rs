@@ -2,17 +2,20 @@
 //!
 //! CPU/RAM/диск/сеть — `sysinfo`. GPU: NVML (NVIDIA), иначе LibreHardwareMonitor
 //! (только если уже запущен — сами LHM не поднимаем).
-//! Температура CPU: HWiNFO Shared Memory (portable ставится автоматически),
-//! затем WMI / уже работающий LHM.
+//! Температура CPU: PawnIO (официальные модули Intel/AMD), если драйвер
+//! поставить не удалось - HWiNFO, затем WMI / уже работающий LHM.
 
 #[path = "hwinfo.rs"]
 mod hwinfo;
+#[path = "pawnio.rs"]
+mod pawnio;
 #[path = "lhm_http.rs"]
 mod lhm_http;
 #[path = "battery.rs"]
 mod battery;
 
-pub use battery::{list_devices as list_battery_devices, BatteryDevice, BatteryKind};
+pub use battery::list_devices as list_battery_devices;
+pub use pawnio::run_helper as pawnio_helper;
 
 use std::time::{Duration, Instant};
 
@@ -44,9 +47,9 @@ use windows::Win32::System::Wmi::{
     WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 
-use crate::config::Metric;
+use akp_core::config::Metric;
+use akp_core::{BatteryDevice, GpuInfo, Snapshot};
 
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Как часто перечитываем занятость диска.
 const DISK_REFRESH: Duration = Duration::from_secs(30);
 /// Как часто опрашиваем WMI LibreHardwareMonitor, пока он отвечает.
@@ -56,42 +59,6 @@ const LHM_RETRY: Duration = Duration::from_secs(1);
 /// Как часто опрашиваем источник, метрики которого нет в активной сцене:
 /// окну нужно знать, доступна ли метрика, и показывать её превью.
 const IDLE_REFRESH: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct GpuInfo {
-    pub name: String,
-    pub temp_c: Option<f32>,
-    pub load: Option<f32>,
-    pub mem_used: u64,
-    pub mem_total: u64,
-    pub fan_percent: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
-pub struct Snapshot {
-    pub cpu_load: f32,
-    pub cpu_temp: Option<f32>,
-    pub cpu_freq_mhz: u64,
-    pub cpu_max_core_load: f32,
-    pub cpu_thread_count: u32,
-    pub ram_percent: f32,
-    pub ram_used: u64,
-    pub ram_total: u64,
-    pub gpu: Option<GpuInfo>,
-    pub disk_percent: Option<f32>,
-    /// Активное время дисков, %, как в диспетчере задач.
-    pub disk_activity: Option<f32>,
-    pub disk_used: u64,
-    pub disk_total: u64,
-    pub net_down_bps: u64,
-    pub net_up_bps: u64,
-    pub uptime_secs: u64,
-    pub clock: String,
-    /// Заряд мышей / геймпадов / Bluetooth с Battery Service.
-    pub batteries: Vec<BatteryDevice>,
-}
 
 pub struct Monitor {
     sys: System,
@@ -107,7 +74,10 @@ pub struct Monitor {
     gpu_name: String,
     needs: Needs,
     cpu_temp: Option<f32>,
+    cpu_power: Option<f32>,
+    ram_power: Option<f32>,
     last_cpu_temp_poll: Option<Instant>,
+    last_power_poll: Option<Instant>,
     gpu: Option<GpuInfo>,
     last_gpu_poll: Option<Instant>,
     disk_counter: Option<DiskActivity>,
@@ -123,6 +93,7 @@ pub struct Monitor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Needs {
     pub cpu_temp: bool,
+    pub power: bool,
     pub gpu: bool,
     pub net: bool,
     pub disk_activity: bool,
@@ -132,6 +103,7 @@ pub struct Needs {
 impl Needs {
     pub const ALL: Self = Self {
         cpu_temp: true,
+        power: true,
         gpu: true,
         net: true,
         disk_activity: true,
@@ -141,6 +113,7 @@ impl Needs {
     pub fn from_metrics(metrics: impl IntoIterator<Item = Metric>) -> Self {
         let mut needs = Self {
             cpu_temp: false,
+            power: false,
             gpu: false,
             net: false,
             disk_activity: false,
@@ -149,7 +122,10 @@ impl Needs {
         for metric in metrics {
             match metric {
                 Metric::CpuTemp => needs.cpu_temp = true,
-                Metric::GpuTemp | Metric::GpuLoad | Metric::GpuVram | Metric::GpuVramPercent | Metric::GpuFan => needs.gpu = true,
+                Metric::CpuPower | Metric::RamPower => needs.power = true,
+                Metric::GpuTemp | Metric::GpuLoad | Metric::GpuVram | Metric::GpuVramPercent | Metric::GpuFan | Metric::GpuPower => {
+                    needs.gpu = true
+                }
                 Metric::NetDown | Metric::NetUp => needs.net = true,
                 Metric::DiskActivity => needs.disk_activity = true,
                 Metric::DeviceBattery => needs.battery = true,
@@ -276,8 +252,8 @@ impl Monitor {
             }
         }
 
-        // Прогрев HWiNFO в фоне: portable + Shared Memory, без окон LHM/SM.
-        hwinfo::request_ensure();
+        // PawnIO в фоне. HWiNFO поднимается только если драйвер недоступен.
+        pawnio::request_ensure();
 
         Ok(Self {
             sys,
@@ -293,7 +269,10 @@ impl Monitor {
             gpu_name,
             needs: Needs::ALL,
             cpu_temp: None,
+            cpu_power: None,
+            ram_power: None,
             last_cpu_temp_poll: None,
+            last_power_poll: None,
             gpu: None,
             last_gpu_poll: None,
             disk_counter: DiskActivity::open(),
@@ -370,13 +349,18 @@ impl Monitor {
                     static WARNED: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        println!(
-                            "[monitor] температура CPU недоступна: ждём HWiNFO Shared Memory"
-                        );
+                        println!("[monitor] температура CPU пока недоступна");
                     }
                 }
             }
             self.cpu_temp = sensor_cpu_temp.or(self.lhm_cpu_temp);
+        }
+
+        if due(self.needs.power, self.last_power_poll) {
+            self.last_power_poll = Some(now);
+            let (cpu, ram) = pawnio::read_power();
+            self.cpu_power = cpu;
+            self.ram_power = ram;
         }
 
         if due(self.needs.gpu, self.last_gpu_poll) {
@@ -397,6 +381,8 @@ impl Monitor {
         Snapshot {
             cpu_load: self.sys.global_cpu_usage(),
             cpu_temp: self.cpu_temp,
+            cpu_power: self.cpu_power,
+            ram_power: self.ram_power,
             cpu_freq_mhz,
             cpu_max_core_load,
             cpu_thread_count,
@@ -463,6 +449,7 @@ impl Monitor {
         }
 
         let fan_percent = dev.fan_speed(0).ok();
+        let power_w = dev.power_usage().ok().map(|milliwatts| milliwatts as f32 / 1000.0);
 
         Some(GpuInfo {
             name,
@@ -471,6 +458,7 @@ impl Monitor {
             mem_used,
             mem_total,
             fan_percent,
+            power_w,
         })
     }
 
@@ -489,6 +477,7 @@ impl Monitor {
             mem_used: snap.mem_used.unwrap_or(0),
             mem_total: snap.mem_total.unwrap_or(0),
             fan_percent: snap.fan_percent,
+            power_w: None,
         })
     }
 
@@ -574,19 +563,21 @@ fn is_cpu_label(label: &str) -> bool {
         || label.contains("zenpower")
 }
 
-/// Байты в гибибайты с одним знаком.
-pub fn gib(bytes: u64) -> f64 {
-    bytes as f64 / GIB
-}
-
-/// Внешние источники CPU temp: HWiNFO (авто), затем WMI / уже работающий LHM.
+/// Внешние источники CPU temp: PawnIO, иначе HWiNFO, затем WMI / уже работающий LHM.
 fn external_cpu_temp() -> Option<f32> {
-    if let Some(temp) = hwinfo_cpu_temp() {
+    if let Some(temp) = pawnio::read_cached() {
         return Some(temp);
     }
-    // Установка/запуск только в фоне — не блокируем тик метрик.
-    hwinfo::request_ensure();
-    hardware_monitor_cpu_temp().or_else(|| lhm_http::cpu_temp_if_running(select_cpu_temperature))
+    if pawnio::failed() {
+        if let Some(temp) = hwinfo_cpu_temp() {
+            return Some(temp);
+        }
+        hwinfo::request_ensure();
+        return hardware_monitor_cpu_temp()
+            .or_else(|| lhm_http::cpu_temp_if_running(select_cpu_temperature));
+    }
+    pawnio::request_ensure();
+    hwinfo_cpu_temp()
 }
 
 /// COM на потоке: Uninitialize только если именно мы сделали первую инициализацию.

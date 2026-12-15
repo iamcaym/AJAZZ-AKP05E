@@ -1,10 +1,10 @@
 //! Событийные действия кнопок. Здесь нет фонового опроса или перехвата ввода.
 
 use anyhow::{anyhow, Result};
-use crate::config::{MediaAction, TileAction};
+use akp_core::config::{MediaAction, TileAction};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, KEYBDINPUT, KEYBD_EVENT_FLAGS, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
-    KEYEVENTF_EXTENDEDKEY, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, MAPVK_VK_TO_VSC, MapVirtualKeyW, VIRTUAL_KEY,
 };
 
 /// Результат выполнения действия: смена страницы или только side-effect.
@@ -13,6 +13,8 @@ pub enum ActionEffect {
     None,
     NextPage,
     PrevPage,
+    NextScene,
+    PrevScene,
 }
 
 /// Запускает путь / URL / `taskmgr` через обработчик Windows без окна консоли.
@@ -37,6 +39,8 @@ pub fn run_tile_action(action: &TileAction) -> Result<ActionEffect> {
         TileAction::NoAction => Ok(ActionEffect::None),
         TileAction::NextPage => Ok(ActionEffect::NextPage),
         TileAction::PrevPage => Ok(ActionEffect::PrevPage),
+        TileAction::NextScene => Ok(ActionEffect::NextScene),
+        TileAction::PrevScene => Ok(ActionEffect::PrevScene),
         TileAction::Media(media) => {
             send_media(*media)?;
             Ok(ActionEffect::None)
@@ -44,14 +48,18 @@ pub fn run_tile_action(action: &TileAction) -> Result<ActionEffect> {
         TileAction::Hotkey {
             key,
             ctrl,
+            rctrl,
             alt,
+            ralt,
             shift,
+            rshift,
             win,
+            rwin,
         } => {
             if key.trim().is_empty() {
                 return Ok(ActionEffect::None);
             }
-            send_hotkey(key.trim(), *ctrl, *alt, *shift, *win)?;
+            send_hotkey(key.trim(), *ctrl, *rctrl, *alt, *ralt, *shift, *rshift, *win, *rwin)?;
             Ok(ActionEffect::None)
         }
         TileAction::Launch { path } => {
@@ -72,6 +80,14 @@ fn virtual_key(key: &str) -> Option<u16> {
         "DOWN" => Some(0x28),
         "LEFT" => Some(0x25),
         "RIGHT" => Some(0x27),
+        "SHIFT" | "LSHIFT" => Some(0xA0),
+        "RSHIFT" => Some(0xA1),
+        "CTRL" | "CONTROL" | "LCTRL" => Some(0xA2),
+        "RCTRL" => Some(0xA3),
+        "ALT" | "LALT" => Some(0xA4),
+        "RALT" => Some(0xA5),
+        "WIN" | "LWIN" => Some(0x5B),
+        "RWIN" => Some(0x5C),
         value if value.len() == 1 && value.as_bytes()[0].is_ascii_alphanumeric() => {
             Some(value.as_bytes()[0] as u16)
         }
@@ -85,20 +101,42 @@ fn virtual_key(key: &str) -> Option<u16> {
 }
 
 /// Отправляет обычное нажатие/отпускание сочетания клавиш Windows.
-pub fn send_hotkey(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Result<()> {
+pub fn send_hotkey(
+    key: &str,
+    ctrl: bool,
+    rctrl: bool,
+    alt: bool,
+    ralt: bool,
+    shift: bool,
+    rshift: bool,
+    win: bool,
+    rwin: bool,
+) -> Result<()> {
     let key = virtual_key(key).ok_or_else(|| anyhow!("неизвестная клавиша сочетания"))?;
-    let mut modifiers = Vec::with_capacity(3);
+    let mut modifiers = Vec::with_capacity(8);
     if ctrl {
         modifiers.push(0x11);
+    }
+    if rctrl {
+        modifiers.push(0xA3);
     }
     if alt {
         modifiers.push(0x12);
     }
+    if ralt {
+        modifiers.push(0xA5);
+    }
     if shift {
         modifiers.push(0x10);
     }
+    if rshift {
+        modifiers.push(0xA1);
+    }
     if win {
         modifiers.push(0x5B);
+    }
+    if rwin {
+        modifiers.push(0x5C);
     }
 
     let mut inputs = Vec::with_capacity(modifiers.len() * 2 + 2);
@@ -136,13 +174,15 @@ pub fn send_media(action: MediaAction) -> Result<()> {
 }
 
 fn key_input(vk: u16, up: bool) -> INPUT {
+    let extended = matches!(vk, 0xA3 | 0xA5 | 0x5C);
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk),
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                dwFlags: if extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }
+                    | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -150,13 +190,35 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::virtual_key;
+
+    #[test]
+    fn right_shift_is_not_left_shift() {
+        assert_eq!(virtual_key("Shift"), Some(0xA0));
+        assert_eq!(virtual_key("RShift"), Some(0xA1));
+        assert_eq!(virtual_key("Ctrl"), Some(0xA2));
+        assert_eq!(virtual_key("RCtrl"), Some(0xA3));
+        assert_eq!(virtual_key("Alt"), Some(0xA4));
+        assert_eq!(virtual_key("RAlt"), Some(0xA5));
+        assert_eq!(virtual_key("Win"), Some(0x5B));
+        assert_eq!(virtual_key("RWin"), Some(0x5C));
+        assert_ne!(virtual_key("Shift"), virtual_key("RShift"));
+        assert_ne!(virtual_key("Ctrl"), virtual_key("RCtrl"));
+        assert_ne!(virtual_key("Alt"), virtual_key("RAlt"));
+        assert_ne!(virtual_key("Win"), virtual_key("RWin"));
+    }
+}
+
 fn media_input(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
+                wScan: scan,
                 dwFlags: KEYEVENTF_EXTENDEDKEY
                     | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
                 time: 0,

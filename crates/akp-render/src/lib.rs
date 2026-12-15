@@ -8,12 +8,14 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, Result};
 use ab_glyph::{FontArc, PxScale};
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
-use imageproc::drawing::{draw_filled_rect_mut, draw_text_mut, text_size};
+use imageproc::drawing::{
+    draw_filled_circle_mut, draw_filled_rect_mut, draw_text_mut, text_size,
+};
 use imageproc::rect::Rect as PixelRect;
 
-use crate::config::{Config, Gradient, Metric, Style, TileColors, ZoneCfg};
-use crate::monitor::{gib, Snapshot};
-use crate::shared::AudioState;
+use akp_core::config::{Config, DeviceIcon, Gradient, Metric, Style, TileColors, ZoneCfg};
+use akp_core::{gib, BatteryKind, Snapshot};
+use akp_core::AudioState;
 
 pub const KEY_W: u32 = 112;
 pub const KEY_H: u32 = 112;
@@ -23,8 +25,7 @@ pub const ZONE_H: u32 = 112;
 type Color = Rgb<u8>;
 
 /// Фон плиток и пустых ячеек: чистый чёрный, без серой «подложки».
-const BG: Color = Rgb([0, 0, 0]);
-/// Только дорожки полос/колец, чуть светлее фона, чтобы полоска читалась.
+/// Только дорожки полос/колец, чуть светлее чёрного, чтобы полоска читалась.
 const BG_SOFT: Color = Rgb([28, 28, 28]);
 const TEXT: Color = Rgb([232, 236, 243]);
 const MUTED: Color = Rgb([128, 138, 156]);
@@ -59,6 +60,7 @@ impl TileText {
 /// Цвета одной плитки после применения общих настроек и своих цветов плитки.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TilePalette {
+    pub bg: [u8; 3],
     pub digit: [u8; 3],
     pub bar: [u8; 3],
     pub gradient: Option<Gradient>,
@@ -72,6 +74,7 @@ impl TilePalette {
             .filter(|metric| metric.supports_gradient())
             .and_then(|metric| colors.gradient.or(if custom { None } else { cfg.monitor.gradient(metric) }));
         Self {
+            bg: colors.bg.unwrap_or(cfg.device.bg_color),
             digit: colors.digit.unwrap_or(cfg.device.digit_color),
             bar: colors.bar.unwrap_or(cfg.device.bar_color),
             gradient,
@@ -129,16 +132,17 @@ impl Renderer {
         snap: &Snapshot,
         palette: TilePalette,
         battery_device: Option<&str>,
+        battery_icon: Option<DeviceIcon>,
     ) -> RgbImage {
         if metric == Metric::DeviceBattery {
-            return self.battery_key_tile(snap, battery_device, style, palette);
+            return self.battery_key_tile(snap, battery_device, battery_icon, style, palette);
         }
         let text = metric_text(metric, snap, None);
         let (digit_color, bar_color) = palette.colors(text.level);
         match style {
-            Style::Value => self.value_tile(&text, digit_color),
-            Style::Bar => self.bar_tile(&text, digit_color, bar_color),
-            Style::Ring => self.ring_tile(&text, digit_color, bar_color),
+            Style::Value => self.value_tile(&text, digit_color, palette.bg),
+            Style::Bar => self.bar_tile(&text, digit_color, bar_color, palette.bg),
+            Style::Ring => self.ring_tile(&text, digit_color, bar_color, palette.bg),
         }
     }
 
@@ -147,22 +151,23 @@ impl Renderer {
         &self,
         snap: &Snapshot,
         battery_device: Option<&str>,
+        battery_icon: Option<DeviceIcon>,
         _style: Style,
         palette: TilePalette,
     ) -> RgbImage {
         let Some(id) = battery_device.map(str::trim).filter(|id| !id.is_empty()) else {
-            return self.blank_tile(KEY_W, KEY_H);
+            return self.blank_tile(KEY_W, KEY_H, palette.bg);
         };
         let Some(dev) = snap.batteries.iter().find(|d| d.id == id) else {
-            return self.blank_tile(KEY_W, KEY_H);
+            return self.blank_tile(KEY_W, KEY_H, palette.bg);
         };
         let text = metric_text(Metric::DeviceBattery, snap, Some(id));
         let (digit_color, bar_color) = palette.colors(text.level);
-        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, BG);
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(palette.bg));
 
         // Левая колонка ~54px, правая — жирный вертикальный бар.
         let left_cx = 28;
-        draw_device_icon_large(&mut img, dev.kind, left_cx, 28, digit_color);
+        draw_device_icon_large(&mut img, shown_kind(battery_icon, dev.kind), left_cx, 28, digit_color, Rgb(palette.bg));
 
         let value = text.value.clone();
         let value_scale = self.fit(&self.bold, &value, 48.0, 28.0, 14.0);
@@ -214,7 +219,7 @@ impl Renderer {
             Rgb(palette.bar)
         };
 
-        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, BG);
+        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, Rgb(palette.bg));
 
         let title_scale = self.fit(&self.regular, &title.to_uppercase(), ZONE_W as f32 - 20.0, 27.0, 15.0);
         let title = self.truncate(&title.to_uppercase(), ZONE_W as f32 - 20.0, title_scale);
@@ -284,7 +289,7 @@ impl Renderer {
             Rgb(palette.bar)
         };
 
-        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, BG);
+        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, Rgb(palette.bg));
 
         let title = title.trim();
         let has_title = !title.is_empty();
@@ -327,19 +332,20 @@ impl Renderer {
             }
         }
 
-        let value = if muted {
-            "MUTE".to_string()
-        } else if !active {
-            "off".to_string()
+        if muted {
+            draw_mute_icon(&mut img, column_width + column_width / 2, row_center, YELLOW);
         } else {
-            format!("{volume}")
-        };
-        let display_value = if active && !muted { format!("{value}%") } else { value };
-        let scale = self.fit(&self.bold, &display_value, column_width as f32 - 4.0, if has_title { 38.0 } else { 44.0 }, 20.0);
-        let (w, h) = text_size(PxScale::from(scale), &self.bold, &display_value);
-        let vx = column_width + (column_width - w as i32) / 2;
-        let vy = row_center - h as i32 / 2;
-        draw_text_mut(&mut img, Rgb(digit_color), vx, vy, PxScale::from(scale), &self.bold, &display_value);
+            let value = if !active {
+                "off".to_string()
+            } else {
+                format!("{volume}%")
+            };
+            let scale = self.fit(&self.bold, &value, column_width as f32 - 4.0, if has_title { 38.0 } else { 44.0 }, 20.0);
+            let (w, h) = text_size(PxScale::from(scale), &self.bold, &value);
+            let vx = column_width + (column_width - w as i32) / 2;
+            let vy = row_center - h as i32 / 2;
+            draw_text_mut(&mut img, Rgb(digit_color), vx, vy, PxScale::from(scale), &self.bold, &value);
+        }
 
         let frac = if muted || !active {
             0.0
@@ -372,9 +378,9 @@ impl Renderer {
         };
 
         match zone.style {
-            Style::Value => self.zone_value_metric(&t, title, digit_color),
-            Style::Bar => self.zone_bar_metric(&t, title, digit_color, bar_color),
-            Style::Ring => self.zone_ring_metric(&t, title, digit_color, bar_color),
+            Style::Value => self.zone_value_metric(&t, title, digit_color, palette.bg),
+            Style::Bar => self.zone_bar_metric(&t, title, digit_color, bar_color, palette.bg),
+            Style::Ring => self.zone_ring_metric(&t, title, digit_color, bar_color, palette.bg),
         }
     }
 
@@ -391,20 +397,20 @@ impl Renderer {
             .map(str::trim)
             .filter(|id| !id.is_empty())
         else {
-            return self.blank_tile(ZONE_W, ZONE_H);
+            return self.blank_tile(ZONE_W, ZONE_H, palette.bg);
         };
         let Some(dev) = snapshot.batteries.iter().find(|d| d.id == id) else {
-            return self.blank_tile(ZONE_W, ZONE_H);
+            return self.blank_tile(ZONE_W, ZONE_H, palette.bg);
         };
         let text = metric_text(Metric::DeviceBattery, snapshot, Some(id));
         if text.label.is_empty() {
-            return self.blank_tile(ZONE_W, ZONE_H);
+            return self.blank_tile(ZONE_W, ZONE_H, palette.bg);
         }
         let (digit_color, bar_color) = palette.colors(text.level);
-        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, BG);
+        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, Rgb(palette.bg));
 
         let left_cx = 52;
-        draw_device_icon_large(&mut img, dev.kind, left_cx, 30, digit_color);
+        draw_device_icon_large(&mut img, shown_kind(zone.battery_icon, dev.kind), left_cx, 30, digit_color, Rgb(palette.bg));
 
         let value = text.value.clone();
         let value_scale = self.fit(&self.bold, &value, 70.0, 32.0, 16.0);
@@ -444,8 +450,8 @@ impl Renderer {
         img
     }
 
-    fn zone_value_metric(&self, t: &TileText, title: &str, digit_color: Color) -> RgbImage {
-        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, BG);
+    fn zone_value_metric(&self, t: &TileText, title: &str, digit_color: Color, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, Rgb(bg));
         let title_scale = self.fit(&self.regular, &title.to_uppercase(), ZONE_W as f32 - 18.0, 23.0, 13.0);
         let title = self.truncate(&title.to_uppercase(), ZONE_W as f32 - 18.0, title_scale);
         self.text_center_top(&mut img, &title, ZONE_W as i32 / 2, 2, title_scale, MUTED, false);
@@ -490,8 +496,9 @@ impl Renderer {
         title: &str,
         digit_color: Color,
         bar_color: Color,
+        bg: [u8; 3],
     ) -> RgbImage {
-        let mut img = self.zone_value_metric(t, title, digit_color);
+        let mut img = self.zone_value_metric(t, title, digit_color, bg);
         bar(
             &mut img,
             14,
@@ -510,8 +517,9 @@ impl Renderer {
         title: &str,
         digit_color: Color,
         bar_color: Color,
+        bg: [u8; 3],
     ) -> RgbImage {
-        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, BG);
+        let mut img = RgbImage::from_pixel(ZONE_W, ZONE_H, Rgb(bg));
         let title_scale = self.fit(&self.regular, &title.to_uppercase(), ZONE_W as f32 - 18.0, 20.0, 12.0);
         let title = self.truncate(&title.to_uppercase(), ZONE_W as f32 - 18.0, title_scale);
         self.text_center_top(&mut img, &title, ZONE_W as i32 / 2, 1, title_scale, MUTED, false);
@@ -557,26 +565,44 @@ impl Renderer {
                 palette,
             ),
             // Пустой сенсор без приложения и без метрики на устройстве не рисуем.
-            None => self.blank_tile(ZONE_W, ZONE_H),
+            None => self.blank_tile(ZONE_W, ZONE_H, palette.bg),
         }
     }
 
     /// Служебная плитка: подпись сверху, крупное значение по центру.
     /// Пустая плитка фонового цвета для незанятой ячейки.
-    pub fn blank_tile(&self, width: u32, height: u32) -> RgbImage {
-        RgbImage::from_pixel(width, height, BG)
+    pub fn blank_tile(&self, width: u32, height: u32, bg: [u8; 3]) -> RgbImage {
+        RgbImage::from_pixel(width, height, Rgb(bg))
     }
 
-    pub fn message_tile(&self, label: &str, value: &str, color: Color) -> RgbImage {
-        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, BG);
+    /// Плитка перехода: стрелка вправо или влево, без подписи.
+    pub fn arrow_tile(&self, right: bool, color: Color, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
+        draw_arrow(&mut img, (KEY_W / 2) as i32, (KEY_H / 2) as i32, right, color);
+        img
+    }
+
+    /// Две стрелки: переход между сценами.
+    pub fn scene_tile(&self, right: bool, color: Color, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
+        let dir = if right { 1 } else { -1 };
+        let cx = (KEY_W / 2) as i32;
+        let cy = (KEY_H / 2) as i32;
+        draw_arrow(&mut img, cx - 22 * dir, cy, right, color);
+        draw_arrow(&mut img, cx + 22 * dir, cy, right, color);
+        img
+    }
+
+    pub fn message_tile(&self, label: &str, value: &str, color: Color, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
         let label = self.truncate(&label.to_uppercase(), 94.0, 27.0);
         self.text_center_top(&mut img, &label, 56, 3, 27.0, MUTED, false);
         self.text_center(&mut img, value, 56, 62, 30.0, color, true);
         img
     }
 
-    fn value_tile(&self, t: &TileText, digit_color: Rgb<u8>) -> RgbImage {
-        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, BG);
+    fn value_tile(&self, t: &TileText, digit_color: Rgb<u8>, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
         let label = self.truncate(&t.label.to_uppercase(), 94.0, 28.0);
         self.text_center_top(&mut img, &label, 56, 2, 28.0, MUTED, false);
         self.value_block(&mut img, t, 56, 96.0, 48.0, digit_color);
@@ -584,8 +610,8 @@ impl Renderer {
         img
     }
 
-    fn bar_tile(&self, t: &TileText, digit_color: Rgb<u8>, bar_color: Rgb<u8>) -> RgbImage {
-        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, BG);
+    fn bar_tile(&self, t: &TileText, digit_color: Rgb<u8>, bar_color: Rgb<u8>, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
         let label = self.truncate(&t.label.to_uppercase(), 94.0, 28.0);
         self.text_center_top(&mut img, &label, 56, 2, 28.0, MUTED, false);
         self.value_block(&mut img, t, 52, 96.0, 48.0, digit_color);
@@ -593,8 +619,8 @@ impl Renderer {
         img
     }
 
-    fn ring_tile(&self, t: &TileText, digit_color: Rgb<u8>, bar_color: Rgb<u8>) -> RgbImage {
-        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, BG);
+    fn ring_tile(&self, t: &TileText, digit_color: Rgb<u8>, bar_color: Rgb<u8>, bg: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(KEY_W, KEY_H, Rgb(bg));
 
         let cx = 56.0;
         let cy = 66.0;
@@ -816,6 +842,51 @@ fn vbar(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, frac: f32, color: Co
     }
 }
 
+/// Стрелка с древком и наконечником. `right` смотрит вправо.
+fn draw_arrow(img: &mut RgbImage, cx: i32, cy: i32, right: bool, color: Color) {
+    let dir = if right { 1 } else { -1 };
+    for x in -18..=8 {
+        for y in -4..=4 {
+            paint(img, cx + x * dir, cy + y, color);
+        }
+    }
+    for step in 0..=16 {
+        let reach = 16 - step;
+        for y in -reach..=reach {
+            paint(img, cx + (8 + step) * dir, cy + y, color);
+        }
+    }
+}
+
+/// Значок выключенного звука: динамик и черта.
+fn draw_mute_icon(img: &mut RgbImage, cx: i32, cy: i32, color: Color) {
+    for y in -4..=4 {
+        for x in -14..=-8 {
+            paint(img, cx + x, cy + y, color);
+        }
+    }
+    for step in 0..=10 {
+        let reach = step;
+        for y in -reach..=reach {
+            paint(img, cx - 7 + step, cy + y, color);
+        }
+    }
+    for offset in -16..=16 {
+        paint(img, cx + offset, cy - offset, color);
+        paint(img, cx + offset + 1, cy - offset, color);
+    }
+}
+
+fn paint(img: &mut RgbImage, x: i32, y: i32, color: Color) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x < img.width() && y < img.height() {
+        img.put_pixel(x, y, color);
+    }
+}
+
 /// Вписывает иконку в квадрат, сохраняя пропорции и прозрачные поля.
 fn square_icon(icon: &RgbaImage, size: u32) -> RgbaImage {
     let (w, h) = icon.dimensions();
@@ -980,40 +1051,84 @@ fn short_device_name(name: &str) -> String {
     truncated.to_uppercase()
 }
 
-/// Крупная иконка устройства; `(cx, cy)` — центр.
+fn shown_kind(icon: Option<DeviceIcon>, detected: BatteryKind) -> DeviceIcon {
+    match icon {
+        Some(chosen) => chosen,
+        None => match detected {
+            BatteryKind::Mouse => DeviceIcon::Mouse,
+            BatteryKind::Controller => DeviceIcon::Gamepad,
+            BatteryKind::Bluetooth => DeviceIcon::Headphones,
+        },
+    }
+}
+
+fn fill_rect(img: &mut RgbImage, x: i32, y: i32, w: i32, h: i32, color: Color) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (iw, ih) = img.dimensions();
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(iw as i32);
+    let y1 = (y + h).min(ih as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    draw_filled_rect_mut(
+        img,
+        PixelRect::at(x0, y0).of_size((x1 - x0) as u32, (y1 - y0) as u32),
+        color,
+    );
+}
+
+fn fill_ellipse(img: &mut RgbImage, center: (i32, i32), rx: i32, ry: i32, color: Color) {
+    if rx <= 0 || ry <= 0 {
+        return;
+    }
+    let (cx, cy) = center;
+    for dy in -ry..=ry {
+        let ny = dy as f32 / ry as f32;
+        let span = ((rx as f32) * (1.0 - ny * ny).sqrt()).round() as i32;
+        fill_rect(img, cx - span, cy + dy, span * 2 + 1, 1, color);
+    }
+}
+
+/// Плоская иконка устройства; `(cx, cy)` — центр.
 fn draw_device_icon_large(
     img: &mut RgbImage,
-    kind: crate::monitor::BatteryKind,
+    kind: DeviceIcon,
     cx: i32,
     cy: i32,
     color: Color,
+    hole: Color,
 ) {
     match kind {
-        crate::monitor::BatteryKind::Mouse => {
-            let x = cx - 12;
-            let y = cy - 18;
-            draw_filled_rect_mut(img, PixelRect::at(x + 4, y).of_size(16, 28), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 9, y + 3).of_size(6, 8), BG);
-            draw_filled_rect_mut(img, PixelRect::at(x + 11, y + 28).of_size(4, 5), color);
+        DeviceIcon::Mouse => {
+            fill_ellipse(img, (cx, cy + 2), 8, 13, color);
+            fill_rect(img, cx - 1, cy - 9, 2, 6, hole);
         }
-        crate::monitor::BatteryKind::Controller => {
-            let x = cx - 22;
-            let y = cy - 12;
-            draw_filled_rect_mut(img, PixelRect::at(x, y + 8).of_size(44, 14), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 4, y + 2).of_size(10, 10), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 30, y + 2).of_size(10, 10), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 2, y + 20).of_size(6, 8), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 36, y + 20).of_size(6, 8), color);
+        DeviceIcon::Gamepad => {
+            fill_ellipse(img, (cx, cy + 2), 16, 8, color);
+            fill_rect(img, cx - 12, cy + 1, 8, 2, hole);
+            fill_rect(img, cx - 9, cy - 2, 2, 8, hole);
+            draw_filled_circle_mut(img, (cx + 5, cy - 1), 2, hole);
+            draw_filled_circle_mut(img, (cx + 10, cy + 4), 2, hole);
         }
-        crate::monitor::BatteryKind::Bluetooth => {
-            // Наушники
-            let x = cx - 18;
-            let y = cy - 14;
-            draw_filled_rect_mut(img, PixelRect::at(x + 6, y).of_size(24, 4), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 4, y + 2).of_size(4, 14), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 28, y + 2).of_size(4, 14), color);
-            draw_filled_rect_mut(img, PixelRect::at(x, y + 14).of_size(10, 14), color);
-            draw_filled_rect_mut(img, PixelRect::at(x + 26, y + 14).of_size(10, 14), color);
+        DeviceIcon::Headphones => {
+            fill_ellipse(img, (cx, cy + 1), 13, 10, color);
+            fill_ellipse(img, (cx, cy + 3), 8, 6, hole);
+            fill_rect(img, cx - 15, cy + 3, 30, 14, hole);
+            fill_ellipse(img, (cx - 11, cy + 6), 4, 7, color);
+            fill_ellipse(img, (cx + 11, cy + 6), 4, 7, color);
+        }
+        DeviceIcon::Keyboard => {
+            fill_rect(img, cx - 16, cy - 7, 32, 16, color);
+            for col in 0..4 {
+                fill_rect(img, cx - 14 + col * 7, cy - 5, 5, 3, hole);
+            }
+            fill_rect(img, cx - 14, cy + 1, 5, 3, hole);
+            fill_rect(img, cx - 7, cy + 1, 14, 3, hole);
+            fill_rect(img, cx + 9, cy + 1, 5, 3, hole);
         }
     }
 }
@@ -1029,6 +1144,24 @@ fn uptime_text(secs: u64) -> String {
         format!("{hours}h {minutes}m")
     } else {
         format!("{minutes}m")
+    }
+}
+
+fn watts_text(label: &str, watts: Option<f32>) -> TileText {
+    TileText {
+        label: label.into(),
+        value: watts.map(watts_value).unwrap_or_else(|| "—".into()),
+        unit: "W".into(),
+        frac: None,
+        level: None,
+    }
+}
+
+fn watts_value(watts: f32) -> String {
+    if watts >= 10.0 {
+        format!("{watts:.0}")
+    } else {
+        format!("{watts:.1}")
     }
 }
 
@@ -1100,6 +1233,8 @@ fn metric_text(metric: Metric, s: &Snapshot, battery_device: Option<&str>) -> Ti
             frac: None,
             level: None,
         },
+        Metric::CpuPower => watts_text("CPU", s.cpu_power),
+        Metric::RamPower => watts_text("RAM", s.ram_power),
         Metric::RamPercent => TileText {
             label: "RAM".into(),
             value: format!("{:.0}", s.ram_percent),
@@ -1179,6 +1314,10 @@ fn metric_text(metric: Metric, s: &Snapshot, battery_device: Option<&str>) -> Ti
                 level: g.fan_percent.map(|value| value as f32),
             },
             None => TileText::missing("GPU FAN"),
+        },
+        Metric::GpuPower => match &s.gpu {
+            Some(gpu) => watts_text("GPU", gpu.power_w),
+            None => TileText::missing("GPU"),
         },
         Metric::DiskUsed => match s.disk_percent {
             Some(p) => TileText {

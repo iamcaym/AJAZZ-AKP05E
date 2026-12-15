@@ -2,8 +2,8 @@
 
 //! AKP Deck — клиент для панели AKP05E: мониторинг ПК + окно конфигурации.
 //!
-//! Устройство обслуживается асинхронным циклом на tokio-рантайме (главный
-//! поток), окно конфигурации egui живёт в отдельном потоке. Общаются они
+//! Устройство обслуживается циклом tokio в отдельном потоке. Окно
+//! конфигурации - страница в WebView2 на главном потоке. Общаются они
 //! через [`Shared`] (Mutex). Закрытие окна прячет его в трей, приложение
 //! завершается пунктом «Закрыть» в меню значка.
 //!
@@ -14,18 +14,20 @@
 mod audio;
 mod actions;
 mod autostart;
-mod config;
-mod device;
-mod monitor;
-mod render;
-mod shared;
+mod faces;
 mod tray;
-mod ui;
+mod webview;
+
+use akp_core::config::{self, Config, KeyCfg};
+use akp_core::{AudioState, Shared, Snapshot};
+use akp_device::{self as device, DeckEvent};
+use akp_render::{self as render, Renderer, TilePalette};
+use akp_sensors::{self as monitor, Monitor};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Result};
 use image::{DynamicImage, Rgb, RgbImage};
@@ -39,11 +41,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
-use crate::config::{Config, KeyCfg};
-use crate::device::DeckEvent;
-use crate::monitor::{Monitor, Snapshot};
-use crate::render::{Renderer, TilePalette};
-use crate::shared::{AudioState, Shared};
 
 /// Минимальный интервал опроса метрик.
 const MIN_METRICS_MS: u64 = 250;
@@ -71,6 +68,10 @@ const INTERACTIVE_HOLD: Duration = Duration::from_millis(1500);
 const BLANK_ZONE_KEY: u8 = 100;
 
 fn main() -> Result<()> {
+    if std::env::args().any(|arg| arg == "--pawnio-helper") {
+        monitor::pawnio_helper();
+        return Ok(());
+    }
     // Права администратора — только через app.manifest (requireAdministrator).
     // Программный ShellExecute(runas) поверх манифеста давал двойной UAC /
     // «окно не открывается» — больше не используем.
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
 
-    // Поток устройства (tokio). Окно egui должно жить на главном потоке.
+    // Поток устройства (tokio). Окно страницы живёт на главном потоке.
     let device_shared = Arc::clone(&shared);
     let device_stop = Arc::clone(&stop);
     let device_audio = audio.clone();
@@ -130,47 +131,30 @@ fn main() -> Result<()> {
 
     // Значок в трее. Без него закрытие окна завершает приложение, как раньше.
     let icon = app_icon();
-    match tray::start(Arc::clone(&shared), icon.rgba.clone(), icon.width) {
+    match tray::start(Arc::clone(&shared), icon.rgba, icon.width) {
         Ok(()) => shared_lock(&shared).hide_to_tray = true,
         Err(e) => eprintln!("[tray] {e:#}"),
     }
 
-    // Окно конфигурации на главном потоке.
+    // Страница конфигурации на главном потоке. Выход из цикла сам останавливает трей и устройство.
     let ui_shared = Arc::clone(&shared);
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("AKP Deck — конфигурация")
-            .with_icon(icon)
-            .with_inner_size([1240.0, 860.0])
-            .with_min_inner_size([1000.0, 680.0]),
-        ..Default::default()
-    };
-
-    let ui_result = eframe::run_native(
-        "akp-deck",
-        options,
-        Box::new(move |cc| {
-            ui::setup(&cc.egui_ctx);
-            shared_lock(&ui_shared).egui_ctx = Some(cc.egui_ctx.clone());
-            Ok(Box::new(ui::ConfigApp::new(Arc::clone(&ui_shared))))
-        }),
-    );
-
-    match ui_result {
-        Ok(()) => println!("[ui] окно закрыто, завершение работы"),
-        Err(e) => eprintln!("[ui] окно не открылось: {e}"),
+    if let Err(error) = webview::run(ui_shared, Arc::clone(&stop), device_thread) {
+        eprintln!("[ui] окно не открылось: {error}");
+        tray::stop();
+        stop.store(true, Ordering::SeqCst);
     }
-
-    tray::stop();
-    stop.store(true, Ordering::SeqCst);
-    let _ = device_thread.join();
 
     println!("[app] завершено");
     Ok(())
 }
 
-/// Original geometric app mark (no third party artwork).
-fn app_icon() -> eframe::egui::IconData {
+struct AppIcon {
+    rgba: Vec<u8>,
+    width: u32,
+}
+
+/// Свой круглый знак окна. Чужие картинки не используются.
+fn app_icon() -> AppIcon {
     let size = 64usize;
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
@@ -186,7 +170,7 @@ fn app_icon() -> eframe::egui::IconData {
             if inside_a { rgba[i..i + 4].copy_from_slice(&[245, 249, 255, 255]); }
         }
     }
-    eframe::egui::IconData { rgba, width: size as u32, height: size as u32 }
+    AppIcon { rgba, width: size as u32 }
 }
 
 /// Один экземпляр (v3 — после отказа от dual-mutex elevated/user).
@@ -378,8 +362,13 @@ async fn app_loop(
     // плитку, которая уходит сразу, без очереди.
     let mut zone_pending: Option<ZonePending> = None;
     let mut last_zone_event: Option<Instant> = None;
+    let mut last_tap: Option<(u8, Instant)> = None;
     let mut last_zone_upload: Option<Instant> = None;
     let mut interactive_until: Option<Instant> = None;
+    let mut last_wall = SystemTime::now();
+    // Панель после сна часто стирает кадр уже после первой заливки.
+    let mut settle = Some(now + Duration::from_millis(1500));
+    let mut keepalive_misses = 0u8;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -391,7 +380,36 @@ async fn app_loop(
         }
 
         let now = Instant::now();
+        let wall = SystemTime::now();
+        if wall.duration_since(last_wall).unwrap_or_default() > Duration::from_secs(8) {
+            return Err(anyhow!("система вышла из сна, переподключаю панель"));
+        }
+        if settle.is_some_and(|at| now >= at) {
+            settle = None;
+            sent.clear();
+            last_render.clear();
+            burst = true;
+            let audio_state = audio.snapshot();
+            redraw_all(
+                &renderer,
+                &cfg,
+                page_index,
+                &snapshot,
+                &volumes,
+                &muted,
+                &audio_state,
+                &mut queue,
+                &mut sent,
+                &mut last_render,
+                true,
+                now,
+            )
+            .await?;
+        }
         let mut wake = next_metrics.min(next_keepalive).min(next_cfg_check).min(next_audio).min(next_dynamic);
+        if let Some(at) = settle {
+            wake = wake.min(at);
+        }
         if !queue.is_empty() {
             wake = wake.min(next_upload);
         }
@@ -401,6 +419,7 @@ async fn app_loop(
             wake = wake.min(now + ZONE_POLL);
         }
         let sleep_for = wake.saturating_duration_since(now);
+        last_wall = SystemTime::now();
 
         tokio::select! {
             biased;
@@ -408,6 +427,7 @@ async fn app_loop(
                 match maybe {
                     Some(InputMsg::Event(event)) => {
                         let page_count = cfg.active_pages().len().max(1);
+                        let mut scene_step: i8 = 0;
                         let requested_page = match &event {
                             DeckEvent::Swipe { left } => {
                                 let action = cfg.active_pages().get(page_index).map(|page| {
@@ -420,6 +440,14 @@ async fn app_loop(
                                         }
                                         Ok(actions::ActionEffect::PrevPage) => {
                                             Some(page_index.saturating_sub(1))
+                                        }
+                                        Ok(actions::ActionEffect::NextScene) => {
+                                            scene_step = 1;
+                                            None
+                                        }
+                                        Ok(actions::ActionEffect::PrevScene) => {
+                                            scene_step = -1;
+                                            None
                                         }
                                         Ok(actions::ActionEffect::None) => {
                                             log(shared, format!(
@@ -449,6 +477,35 @@ async fn app_loop(
                                         matches!(item, KeyCfg::NextPage { index, .. } if *index == *key)
                                     })
                                 }) => Some((page_index + 1) % page_count),
+                            DeckEvent::Key { key, down: true }
+                                if cfg.active_pages().get(page_index).is_some_and(|page| {
+                                    page.keys.iter().any(|item| {
+                                        matches!(item, KeyCfg::PrevPage { index, .. } if *index == *key)
+                                    })
+                                }) =>
+                            {
+                                Some(page_index.saturating_sub(1))
+                            }
+                            DeckEvent::Key { key, down: true }
+                                if cfg.active_pages().get(page_index).is_some_and(|page| {
+                                    page.keys.iter().any(|item| {
+                                        matches!(item, KeyCfg::NextScene { index, .. } if *index == *key)
+                                    })
+                                }) =>
+                            {
+                                scene_step = 1;
+                                None
+                            }
+                            DeckEvent::Key { key, down: true }
+                                if cfg.active_pages().get(page_index).is_some_and(|page| {
+                                    page.keys.iter().any(|item| {
+                                        matches!(item, KeyCfg::PrevScene { index, .. } if *index == *key)
+                                    })
+                                }) =>
+                            {
+                                scene_step = -1;
+                                None
+                            }
                             DeckEvent::Key { key, down: true } => {
                                 if let Some(action) = cfg
                                     .active_pages()
@@ -457,19 +514,23 @@ async fn app_loop(
                                 {
                                     let tile = match action {
                                         KeyCfg::Launch { path, .. } => {
-                                            Some(crate::config::TileAction::Launch { path: path.clone() })
+                                            Some(config::TileAction::Launch { path: path.clone() })
                                         }
-                                        KeyCfg::Hotkey { key, ctrl, alt, shift, win, .. } => {
-                                            Some(crate::config::TileAction::Hotkey {
+                                        KeyCfg::Hotkey { key, ctrl, rctrl, alt, ralt, shift, rshift, win, rwin, .. } => {
+                                            Some(config::TileAction::Hotkey {
                                                 key: key.clone(),
                                                 ctrl: *ctrl,
+                                                rctrl: *rctrl,
                                                 alt: *alt,
+                                                ralt: *ralt,
                                                 shift: *shift,
+                                                rshift: *rshift,
                                                 win: *win,
+                                                rwin: *rwin,
                                             })
                                         }
                                         KeyCfg::Media { action, .. } => {
-                                            Some(crate::config::TileAction::Media(*action))
+                                            Some(config::TileAction::Media(*action))
                                         }
                                         KeyCfg::Metric { on_press, .. } if !on_press.is_no_action() => {
                                             Some(on_press.clone())
@@ -483,6 +544,14 @@ async fn app_loop(
                                             }
                                             Ok(actions::ActionEffect::PrevPage) => {
                                                 Some(page_index.saturating_sub(1))
+                                            }
+                                            Ok(actions::ActionEffect::NextScene) => {
+                                                scene_step = 1;
+                                                None
+                                            }
+                                            Ok(actions::ActionEffect::PrevScene) => {
+                                                scene_step = -1;
+                                                None
                                             }
                                             Ok(actions::ActionEffect::None) => {
                                                 log(shared, format!("клавиша {key:02}: {}", tile.label()));
@@ -503,18 +572,66 @@ async fn app_loop(
                                 }
                             }
                             DeckEvent::TouchTap { zone } => {
+                                if last_tap.is_some_and(|(z, at)| {
+                                    z == *zone && now.duration_since(at) < Duration::from_millis(120)
+                                }) {
+                                    None
+                                } else {
+                                last_tap = Some((*zone, now));
                                 let action = cfg
                                     .active_pages()
                                     .get(page_index)
                                     .and_then(|page| page.zones.iter().find(|z| z.index == *zone))
                                     .map(|z| z.tap_action.clone())
                                     .unwrap_or_default();
+                                if matches!(action, config::TileAction::Media(config::MediaAction::VolumeMute)) {
+                                    if let Some(pending) = toggle_zone_mute(
+                                        &cfg, page_index, *zone, &mut volumes, &mut muted, audio, shared,
+                                    ) {
+                                        zone_pending = Some(pending);
+                                        last_zone_event = Some(Instant::now());
+                                        interactive_until = Some(Instant::now() + INTERACTIVE_HOLD);
+                                        None
+                                    } else {
+                                        match actions::run_tile_action(&action) {
+                                            Ok(actions::ActionEffect::NextPage) => {
+                                                Some((page_index + 1) % page_count)
+                                            }
+                                            Ok(actions::ActionEffect::PrevPage) => {
+                                                Some(page_index.saturating_sub(1))
+                                            }
+                                            Ok(actions::ActionEffect::NextScene) => {
+                                                scene_step = 1;
+                                                None
+                                            }
+                                            Ok(actions::ActionEffect::PrevScene) => {
+                                                scene_step = -1;
+                                                None
+                                            }
+                                            Ok(actions::ActionEffect::None) => None,
+                                            Err(error) => {
+                                                let message = format!("сенсор {zone}: {error:#}");
+                                                eprintln!("[action] {message}");
+                                                log(shared, message);
+                                                None
+                                            }
+                                        }
+                                    }
+                                } else {
                                 match actions::run_tile_action(&action) {
                                     Ok(actions::ActionEffect::NextPage) => {
                                         Some((page_index + 1) % page_count)
                                     }
                                     Ok(actions::ActionEffect::PrevPage) => {
                                         Some(page_index.saturating_sub(1))
+                                    }
+                                    Ok(actions::ActionEffect::NextScene) => {
+                                        scene_step = 1;
+                                        None
+                                    }
+                                    Ok(actions::ActionEffect::PrevScene) => {
+                                        scene_step = -1;
+                                        None
                                     }
                                     Ok(actions::ActionEffect::None) => {
                                         if !action.is_no_action() {
@@ -529,9 +646,47 @@ async fn app_loop(
                                         None
                                     }
                                 }
+                                }
+                                }
                             }
                             _ => None,
                         };
+                        if scene_step != 0 && cfg.scenes.len() > 1 {
+                            let len = cfg.scenes.len();
+                            let next = if scene_step > 0 {
+                                (cfg.active_scene + 1) % len
+                            } else {
+                                (cfg.active_scene + len - 1) % len
+                            };
+                            cfg.active_scene = next;
+                            page_index = 0;
+                            let _ = config::try_save(&cfg);
+                            {
+                                let mut state = shared_lock(shared);
+                                state.config = cfg.clone();
+                                state.active_scene = next;
+                                state.active_page = 0;
+                                state.config_revision = state.config_revision.wrapping_add(1);
+                                applied_config_revision = state.config_revision;
+                            }
+                            cfg_mtime = config::mtime();
+                            next_metrics = Instant::now() + effective_interval(&cfg, page_index);
+                            queue = UploadQueue::default();
+                            burst = true;
+                            next_upload = Instant::now();
+                            sent.clear();
+                            last_render.clear();
+                            last_zones = None;
+                            zone_pending = None;
+                            sync_audio(&cfg, page_index, audio, &mut volumes, &mut muted, shared);
+                            let audio_state = audio.snapshot();
+                            redraw_all(
+                                &renderer, &cfg, page_index, &snapshot, &volumes, &muted,
+                                &audio_state, &mut queue, &mut sent, &mut last_render, true, now,
+                            ).await?;
+                            log(shared, format!("сцена: {}", cfg.scenes[next].name));
+                            continue;
+                        }
                         if let Some(next_page) = requested_page.filter(|next| *next != page_index) {
                             page_index = next_page;
                             next_metrics = Instant::now() + effective_interval(&cfg, page_index);
@@ -673,18 +828,25 @@ async fn app_loop(
                 .collect();
             let mixers_changed = cfg.audio.merge_sessions(sessions.iter().copied());
             let dynamic_changed = cfg.resolve_dynamic_apps(sessions.iter().copied());
-            if mixers_changed || dynamic_changed {
+            let battery_ids: Vec<&str> = snapshot.batteries.iter().map(|device| device.id.as_str()).collect();
+            let battery_changed = cfg.resolve_dynamic_batteries(battery_ids);
+            if mixers_changed || dynamic_changed || battery_changed {
                 {
                     let mut state = shared_lock(shared);
                     if mixers_changed {
                         state.config.audio.mixers = cfg.audio.mixers.clone();
                     }
-                    if dynamic_changed {
+                    if dynamic_changed || battery_changed {
                         state.config.scenes = cfg.scenes.clone();
-                        state.push_log("динамический захват обновил микшеры".into());
+                        if dynamic_changed {
+                            state.push_log("динамический захват обновил микшеры".into());
+                        }
+                        if battery_changed {
+                            state.push_log("динамический захват обновил заряд".into());
+                        }
                     }
                 }
-                if dynamic_changed {
+                if dynamic_changed || battery_changed {
                     sync_audio(&cfg, page_index, audio, &mut volumes, &mut muted, shared);
                     prime_zone_icons(audio, &cfg);
                     redraw_all(
@@ -827,6 +989,12 @@ async fn app_loop(
         if now >= next_keepalive {
             if let Err(e) = deck.dev.keep_alive().await {
                 eprintln!("[deck] keep-alive: {e}");
+                keepalive_misses = keepalive_misses.saturating_add(1);
+                if keepalive_misses >= 2 {
+                    return Err(anyhow!("панель не отвечает, переподключаю"));
+                }
+            } else {
+                keepalive_misses = 0;
             }
             next_keepalive = Instant::now() + KEEPALIVE;
         }
@@ -886,14 +1054,18 @@ async fn input_task(reader: Arc<DeviceStateReader>, tx: mpsc::UnboundedSender<In
             .await
         {
             Ok(Some(buf)) => {
-                // Короткий пакет подтверждения загрузки картинки: байт 9
-                // равен нулю. Он нужен только для замера задержки flush.
-                if buf.get(9) == Some(&0) {
-                    if tx.send(InputMsg::Ack).is_err() {
+                // Поток координат пальца, это не нажатие и не подтверждение картинки.
+                if buf.starts_with(b"ACK\0ARX") {
+                    continue;
+                }
+                // Подтверждение загрузки: байт 9 равен нулю и в пакете нет
+                // координаты тапа. Такой пакет нужен только для замера flush.
+                if let Some(event) = device::parse(&buf) {
+                    if tx.send(InputMsg::Event(event)).is_err() {
                         return;
                     }
-                } else if let Some(event) = device::parse(&buf) {
-                    if tx.send(InputMsg::Event(event)).is_err() {
+                } else if buf.get(9) == Some(&0) {
+                    if tx.send(InputMsg::Ack).is_err() {
                         return;
                     }
                 } else {
@@ -954,20 +1126,22 @@ async fn handle_event(
                 .get(page_index)
                 .and_then(|page| page.encoders.iter().find(|item| item.index == encoder))
                 .map(|item| item.press_action.clone())
-                .unwrap_or(crate::config::EncoderPressAction::MuteApplication);
-            if press_action == crate::config::EncoderPressAction::NoAction {
+                .unwrap_or(config::EncoderPressAction::MuteApplication);
+            if press_action == config::EncoderPressAction::NoAction {
                 return Ok(None);
             }
-            if let crate::config::EncoderPressAction::Media(action) = &press_action {
-                match actions::send_media(*action) {
-                    Ok(()) => log(shared, format!("крутилка {encoder}: {}", action.label())),
-                    Err(error) => log(shared, format!("крутилка {encoder}: не удалось отправить команду мультимедиа: {error:#}")),
+            if let config::EncoderPressAction::Media(action) = &press_action {
+                if *action != config::MediaAction::VolumeMute {
+                    match actions::send_media(*action) {
+                        Ok(()) => log(shared, format!("крутилка {encoder}: {}", action.label())),
+                        Err(error) => log(shared, format!("крутилка {encoder}: не удалось отправить команду мультимедиа: {error:#}")),
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
             }
-            if let crate::config::EncoderPressAction::Hotkey { key, ctrl, alt, shift, win } = &press_action {
+            if let config::EncoderPressAction::Hotkey { key, ctrl, rctrl, alt, ralt, shift, rshift, win, rwin } = &press_action {
                 if !key.trim().is_empty() {
-                    match actions::send_hotkey(key.trim(), *ctrl, *alt, *shift, *win) {
+                    match actions::send_hotkey(key.trim(), *ctrl, *rctrl, *alt, *ralt, *shift, *rshift, *win, *rwin) {
                         Ok(()) => log(shared, format!("крутилка {encoder}: горячая клавиша {key}")),
                         Err(error) => log(shared, format!("крутилка {encoder}: не удалось отправить сочетание {key}: {error:#}")),
                     }
@@ -975,6 +1149,9 @@ async fn handle_event(
                 return Ok(None);
             }
             let Some(target_zone) = encoder_sensor(cfg, page_index, encoder) else {
+                if matches!(press_action, config::EncoderPressAction::Media(config::MediaAction::VolumeMute)) {
+                    let _ = actions::send_media(config::MediaAction::VolumeMute);
+                }
                 return Ok(None);
             };
             let Some(slot_index) = target_zone.checked_sub(1).map(|v| v as usize) else {
@@ -998,6 +1175,9 @@ async fn handle_event(
                     if now_muted { "приглушена" } else { "включена" },
                 )
             } else {
+                if matches!(press_action, config::EncoderPressAction::Media(config::MediaAction::VolumeMute)) {
+                    let _ = actions::send_media(config::MediaAction::VolumeMute);
+                }
                 // Без привязки — прежнее локальное поведение: громкость
                 // запоминается, на панели показывается 0%.
                 let (new_volume, action) = match muted.get_mut(slot_index) {
@@ -1034,9 +1214,9 @@ async fn handle_event(
         DeckEvent::Twist { encoder, delta } => {
             let binding = cfg.active_pages().get(page_index).and_then(|page| page.encoders.iter().find(|item| item.index == encoder))
                 .map(|item| if delta >= 0 { item.clockwise } else { item.counter_clockwise })
-                .unwrap_or(crate::config::EncoderBinding::Volume);
-            if binding == crate::config::EncoderBinding::NoAction { return Ok(None); }
-            if let crate::config::EncoderBinding::Media(action) = binding {
+                .unwrap_or(config::EncoderBinding::Volume);
+            if binding == config::EncoderBinding::NoAction { return Ok(None); }
+            if let config::EncoderBinding::Media(action) = binding {
                 match actions::send_media(action) {
                     Ok(()) => log(shared, format!("крутилка {encoder}: {}", action.label())),
                     Err(error) => log(shared, format!("крутилка {encoder}: не удалось отправить команду мультимедиа: {error:#}")),
@@ -1075,8 +1255,8 @@ async fn handle_event(
                 .map(|item| item.step_percent.clamp(1, 10) as i32)
                 .unwrap_or(5);
             let steps = match binding {
-                crate::config::EncoderBinding::VolumeUp => (delta as i32).abs(),
-                crate::config::EncoderBinding::VolumeDown => -(delta as i32).abs(),
+                config::EncoderBinding::VolumeUp => (delta as i32).abs(),
+                config::EncoderBinding::VolumeDown => -(delta as i32).abs(),
                 _ => delta as i32,
             };
             let new_volume = (base + steps * step).clamp(0, 100);
@@ -1113,6 +1293,53 @@ async fn handle_event(
     }
 }
 
+/// «Выключить звук» на сенсоре с приложением: mute этой сессии, громкость сохраняется.
+fn toggle_zone_mute(
+    cfg: &Config,
+    page_index: usize,
+    zone: u8,
+    volumes: &mut [i32; device::ENCODER_COUNT],
+    muted: &mut [Option<i32>; device::ENCODER_COUNT],
+    audio: &audio::Audio,
+    shared: &Arc<Mutex<Shared>>,
+) -> Option<ZonePending> {
+    let slot = zone.checked_sub(1)? as usize;
+    if slot >= volumes.len() {
+        return None;
+    }
+    let app = cfg
+        .active_pages()
+        .get(page_index)?
+        .zones
+        .iter()
+        .find(|item| item.index == zone)?
+        .app
+        .clone()
+        .map(|name| name.to_lowercase());
+    let now_muted = muted[slot].is_none();
+    muted[slot] = now_muted.then_some(volumes[slot]);
+    if let Some(app) = app.as_deref() {
+        audio.set_mute(app, now_muted);
+    } else {
+        let _ = actions::send_media(config::MediaAction::VolumeMute);
+    }
+    let message = format!(
+        "сенсор {zone}: {} → {}%",
+        if now_muted { "выключена" } else { "включена" },
+        volumes[slot]
+    );
+    println!("[strip] {message}");
+    log(shared, message);
+    let mut state = shared_lock(shared);
+    state.volumes = *volumes;
+    state.muted = std::array::from_fn(|i| muted[i].is_some());
+    Some(ZonePending {
+        encoder: zone,
+        volume: volumes[slot],
+        muted: now_muted,
+    })
+}
+
 /// Ключ приложения, привязанного к зоне (1..4).
 fn zone_app(cfg: &Config, page_index: usize, encoder: u8) -> Option<String> {
     let zone = encoder_sensor(cfg, page_index, encoder)?;
@@ -1122,6 +1349,7 @@ fn zone_app(cfg: &Config, page_index: usize, encoder: u8) -> Option<String> {
         .iter()
         .find(|item| item.index == zone)
         .and_then(|zone| zone.app.clone())
+        .map(|app| app.to_lowercase())
 }
 
 /// Сенсор (1..4), которым управляет крутилка. `None` - крутилка «Без привязки»
@@ -1148,14 +1376,14 @@ fn sync_audio(
 
     if let Some(page) = cfg.active_pages().get(page_index) {
         for zone in &page.zones {
-            let Some(app) = zone.app.as_deref() else {
+            let Some(app) = zone.app.as_deref().map(|name| name.to_lowercase()) else {
                 continue;
             };
             let index = zone.index.saturating_sub(1) as usize;
             if index >= volumes.len() {
                 continue;
             }
-            let Some(session) = state.session(app) else {
+            let Some(session) = state.session(&app) else {
                 continue;
             };
 
@@ -1196,6 +1424,13 @@ fn prime_zone_icons(audio: &audio::Audio, cfg: &Config) {
             let path = zone.app_path.clone()?;
             Some((app, path))
         })
+        .chain(cfg.audio.mixers.iter().filter_map(|entry| {
+            if entry.app.is_empty() || entry.exe_path.is_empty() {
+                None
+            } else {
+                Some((entry.app.clone(), entry.exe_path.clone()))
+            }
+        }))
         .collect();
     audio.prime_icons(&items);
 }
@@ -1303,13 +1538,16 @@ async fn redraw_all(
         };
         let palette = TilePalette::resolve(cfg, key.colors(), metric);
         let img = match key {
-            KeyCfg::Metric { metric, style, battery_device, .. } => {
-                renderer.key_tile(*metric, *style, snapshot, palette, battery_device.as_deref())
+            KeyCfg::Metric { metric, style, battery_device, battery_icon, .. } => {
+                renderer.key_tile(*metric, *style, snapshot, palette, battery_device.as_deref(), *battery_icon)
             }
-            KeyCfg::NextPage { .. } => renderer.message_tile("PAGE", "→", Rgb(palette.digit)),
-            KeyCfg::Launch { path, .. } => renderer.message_tile("ОТКРЫТЬ", path, Rgb(palette.digit)),
-            KeyCfg::Hotkey { key, .. } => renderer.message_tile("КЛАВИША", key, Rgb(palette.digit)),
-            KeyCfg::Media { action, .. } => renderer.message_tile("MEDIA", action.label(), Rgb(palette.digit)),
+            KeyCfg::NextPage { .. } => renderer.arrow_tile(true, Rgb(palette.digit), palette.bg),
+            KeyCfg::PrevPage { .. } => renderer.arrow_tile(false, Rgb(palette.digit), palette.bg),
+            KeyCfg::NextScene { .. } => renderer.scene_tile(true, Rgb(palette.digit), palette.bg),
+            KeyCfg::PrevScene { .. } => renderer.scene_tile(false, Rgb(palette.digit), palette.bg),
+            KeyCfg::Launch { path, .. } => renderer.message_tile("ОТКРЫТЬ", path, Rgb(palette.digit), palette.bg),
+            KeyCfg::Hotkey { key, .. } => renderer.message_tile("КЛАВИША", key, Rgb(palette.digit), palette.bg),
+            KeyCfg::Media { action, .. } => renderer.message_tile("MEDIA", action.label(), Rgb(palette.digit), palette.bg),
         };
 
         upload_if_changed(wire, img, device::KEY_FORMAT, queue, sent).await?;
@@ -1325,7 +1563,7 @@ async fn redraw_all(
         let Some(wire) = device::wire_index(index) else {
             continue;
         };
-        let img = renderer.blank_tile(crate::render::KEY_W, crate::render::KEY_H);
+        let img = renderer.blank_tile(render::KEY_W, render::KEY_H, cfg.device.bg_color);
         upload_if_changed(wire, img, device::KEY_FORMAT, queue, sent).await?;
         last_render.insert(index, now);
     }
@@ -1338,7 +1576,7 @@ async fn redraw_all(
         let Some(wire) = device::zone_index(index) else {
             continue;
         };
-        let img = renderer.blank_tile(crate::render::ZONE_W, crate::render::ZONE_H);
+        let img = renderer.blank_tile(render::ZONE_W, render::ZONE_H, cfg.device.bg_color);
         upload_if_changed(wire, img, device::ZONE_FORMAT, queue, sent).await?;
         last_render.insert(render_key, now);
     }

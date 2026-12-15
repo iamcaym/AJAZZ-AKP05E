@@ -327,6 +327,21 @@ fn kill_our_hwinfo() {
     let _ = silent_command("taskkill.exe", &["/IM", "HWiNFO64.exe", "/F"]);
 }
 
+/// Гасит portable-копию из нашего каталога. Чужой HWiNFO по другому пути не трогает.
+pub(crate) fn stop_installed() {
+    let Some(dir) = hwinfo_dir() else {
+        return;
+    };
+    let pattern = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Get-Process HWiNFO64 -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{pattern}*' }} | Stop-Process -Force"
+    );
+    let _ = silent_command(
+        "powershell.exe",
+        &["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script],
+    );
+}
+
 fn silent_command(program: &str, args: &[&str]) -> Result<std::process::ExitStatus, String> {
     use std::os::windows::process::CommandExt;
     Command::new(program)

@@ -25,12 +25,24 @@ pub struct Config {
     pub pages: Vec<Page>,
 }
 
+/// Светлое или тёмное оформление окна.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
 /// Настройки приложения (не устройства).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppCfg {
     /// Запускать akp-deck при входе в Windows (HKCU Run).
     #[serde(default)]
     pub autostart: bool,
+    /// Оформление окна настроек.
+    #[serde(default)]
+    pub theme: UiTheme,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +189,101 @@ impl Config {
         }
         changed
     }
+
+    /// Назначает свободные устройства кнопкам и сенсорам с динамическим зарядом.
+    /// Устройство, которое уже показывает другая плитка, не захватывается.
+    pub fn resolve_dynamic_batteries<'a>(
+        &mut self,
+        devices: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let live: Vec<&str> = devices.into_iter().filter(|id| !id.is_empty()).collect();
+        let mut changed = false;
+        for scene in &mut self.scenes {
+            for page in &mut scene.pages {
+                let mut taken = std::collections::HashSet::new();
+                for key in &page.keys {
+                    if let KeyCfg::Metric {
+                        metric: Metric::DeviceBattery,
+                        dynamic,
+                        battery_device: Some(id),
+                        ..
+                    } = key
+                    {
+                        if !dynamic {
+                            taken.insert(id.clone());
+                        }
+                    }
+                }
+                for zone in &page.zones {
+                    if zone.metric == Some(Metric::DeviceBattery) && !zone.dynamic {
+                        if let Some(id) = zone.battery_device.clone() {
+                            taken.insert(id);
+                        }
+                    }
+                }
+
+                let mut slots: Vec<(bool, usize)> = Vec::new();
+                for (index, key) in page.keys.iter().enumerate() {
+                    if let KeyCfg::Metric {
+                        metric: Metric::DeviceBattery,
+                        dynamic: true,
+                        ..
+                    } = key
+                    {
+                        slots.push((true, index));
+                    }
+                }
+                for (index, zone) in page.zones.iter().enumerate() {
+                    if zone.metric == Some(Metric::DeviceBattery) && zone.dynamic {
+                        slots.push((false, index));
+                    }
+                }
+                slots.sort_by_key(|(is_key, index)| {
+                    let order = if *is_key {
+                        page.keys[*index].index()
+                    } else {
+                        page.zones[*index].index
+                    };
+                    (!is_key, order)
+                });
+
+                for (is_key, index) in slots {
+                    let current = if is_key {
+                        match &page.keys[index] {
+                            KeyCfg::Metric { battery_device, .. } => battery_device.clone(),
+                            _ => None,
+                        }
+                    } else {
+                        page.zones[index].battery_device.clone()
+                    };
+                    let keep = current.as_deref().is_some_and(|id| {
+                        !taken.contains(id) && live.iter().any(|live_id| *live_id == id)
+                    });
+                    let next = if keep {
+                        current.clone()
+                    } else {
+                        live.iter()
+                            .find(|id| !taken.contains(**id))
+                            .map(|id| (*id).to_string())
+                    };
+                    if let Some(id) = next.clone() {
+                        taken.insert(id);
+                    }
+                    if current != next {
+                        if is_key {
+                            if let KeyCfg::Metric { battery_device, .. } = &mut page.keys[index] {
+                                *battery_device = next;
+                            }
+                        } else {
+                            page.zones[index].battery_device = next;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +297,9 @@ pub struct DeviceCfg {
     pub pid: u16,
     #[serde(default = "default_digit_color")]
     pub digit_color: [u8; 3],
+    /// Фон плиток, если у кнопки нет своего.
+    #[serde(default = "default_bg_color")]
+    pub bg_color: [u8; 3],
     /// Цвет полос и колец, если для плитки не действует градиент.
     #[serde(default = "default_digit_color")]
     pub bar_color: [u8; 3],
@@ -201,6 +311,9 @@ pub struct DeviceCfg {
     /// перерисовываются метрики и зона при вращении крутилки.
     #[serde(default = "default_refresh_hz")]
     pub refresh_hz: u32,
+    /// Цвет корпуса в окне. Не зависит от светлой или тёмной темы.
+    #[serde(default = "default_body_color")]
+    pub body_color: [u8; 3],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +354,8 @@ pub struct MetricGradient {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TileColors {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digit: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bar: Option<[u8; 3]>,
@@ -264,12 +379,18 @@ fn default_refresh_hz() -> u32 {
 
 fn default_digit_color() -> [u8; 3] { [74, 158, 255] }
 
+fn default_bg_color() -> [u8; 3] { [0, 0, 0] }
+
 fn default_vid() -> u16 {
     0x0300
 }
 
 fn default_pid() -> u16 {
     0x3004
+}
+
+fn default_body_color() -> [u8; 3] {
+    [20, 22, 28]
 }
 
 /// Границы по умолчанию для метрик, которые поддерживают градиент.
@@ -298,9 +419,11 @@ impl Default for DeviceCfg {
             vid: default_vid(),
             pid: default_pid(),
             digit_color: default_digit_color(),
+            bg_color: default_bg_color(),
             bar_color: default_digit_color(),
             upload_gap_ms: default_upload_gap(),
             refresh_hz: default_refresh_hz(),
+            body_color: default_body_color(),
         }
     }
 }
@@ -559,6 +682,20 @@ fn default_encoders() -> Vec<EncoderCfg> {
         .collect()
 }
 
+/// Иконка заряда на плитке. Выбирается отдельно от найденного устройства.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceIcon {
+    Mouse,
+    Gamepad,
+    Headphones,
+    Keyboard,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Действие на поворот крутилки. `Volume` - старое значение: громкость в сторону вращения.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -595,6 +732,9 @@ pub struct ZoneCfg {
     /// Id устройства для метрики заряда на сенсоре.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_device: Option<String>,
+    /// Своя иконка заряда. Пусто: рисуется по типу устройства.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_icon: Option<DeviceIcon>,
     #[serde(default, skip_serializing_if = "TileColors::is_empty")]
     pub colors: TileColors,
 }
@@ -615,7 +755,7 @@ pub enum EncoderPressAction {
     MuteApplication,
     NoAction,
     Media(MediaAction),
-    Hotkey { key: String, #[serde(default)] ctrl: bool, #[serde(default)] alt: bool, #[serde(default)] shift: bool, #[serde(default)] win: bool },
+    Hotkey { key: String, #[serde(default)] ctrl: bool, #[serde(default)] rctrl: bool, #[serde(default)] alt: bool, #[serde(default)] ralt: bool, #[serde(default)] shift: bool, #[serde(default)] rshift: bool, #[serde(default)] win: bool, #[serde(default)] rwin: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -633,6 +773,12 @@ pub enum KeyCfg {
         /// Id устройства для `Metric::DeviceBattery` (мышь/геймпад/BT).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         battery_device: Option<String>,
+        /// Динамический захват: берёт устройство, которое ещё никто не показывает.
+        #[serde(default, skip_serializing_if = "is_false")]
+        dynamic: bool,
+        /// Своя иконка. Пусто: рисуется по типу найденного устройства.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        battery_icon: Option<DeviceIcon>,
         /// Действие при нажатии на плитку мониторинга.
         #[serde(default, skip_serializing_if = "TileAction::is_no_action")]
         on_press: TileAction,
@@ -640,6 +786,21 @@ pub enum KeyCfg {
         colors: TileColors,
     },
     NextPage {
+        index: u8,
+        #[serde(default, skip_serializing_if = "TileColors::is_empty")]
+        colors: TileColors,
+    },
+    PrevPage {
+        index: u8,
+        #[serde(default, skip_serializing_if = "TileColors::is_empty")]
+        colors: TileColors,
+    },
+    NextScene {
+        index: u8,
+        #[serde(default, skip_serializing_if = "TileColors::is_empty")]
+        colors: TileColors,
+    },
+    PrevScene {
         index: u8,
         #[serde(default, skip_serializing_if = "TileColors::is_empty")]
         colors: TileColors,
@@ -656,11 +817,19 @@ pub enum KeyCfg {
         #[serde(default)]
         ctrl: bool,
         #[serde(default)]
+        rctrl: bool,
+        #[serde(default)]
         alt: bool,
+        #[serde(default)]
+        ralt: bool,
         #[serde(default)]
         shift: bool,
         #[serde(default)]
+        rshift: bool,
+        #[serde(default)]
         win: bool,
+        #[serde(default)]
+        rwin: bool,
         #[serde(default, skip_serializing_if = "TileColors::is_empty")]
         colors: TileColors,
     },
@@ -677,6 +846,9 @@ impl KeyCfg {
         match self {
             KeyCfg::Metric { index, .. }
             | KeyCfg::NextPage { index, .. }
+            | KeyCfg::PrevPage { index, .. }
+            | KeyCfg::NextScene { index, .. }
+            | KeyCfg::PrevScene { index, .. }
             | KeyCfg::Launch { index, .. }
             | KeyCfg::Hotkey { index, .. }
             | KeyCfg::Media { index, .. } => *index,
@@ -685,7 +857,7 @@ impl KeyCfg {
 
     pub fn set_index(&mut self, value: u8) {
         match self {
-            KeyCfg::Metric { index, .. } | KeyCfg::NextPage { index, .. } |
+            KeyCfg::Metric { index, .. } | KeyCfg::NextPage { index, .. } | KeyCfg::PrevPage { index, .. } | KeyCfg::NextScene { index, .. } | KeyCfg::PrevScene { index, .. } |
             KeyCfg::Launch { index, .. } | KeyCfg::Hotkey { index, .. } |
             KeyCfg::Media { index, .. } => *index = value,
         }
@@ -693,7 +865,7 @@ impl KeyCfg {
 
     pub fn colors(&self) -> &TileColors {
         match self {
-            KeyCfg::Metric { colors, .. } | KeyCfg::NextPage { colors, .. } |
+            KeyCfg::Metric { colors, .. } | KeyCfg::NextPage { colors, .. } | KeyCfg::PrevPage { colors, .. } | KeyCfg::NextScene { colors, .. } | KeyCfg::PrevScene { colors, .. } |
             KeyCfg::Launch { colors, .. } | KeyCfg::Hotkey { colors, .. } |
             KeyCfg::Media { colors, .. } => colors,
         }
@@ -701,7 +873,7 @@ impl KeyCfg {
 
     pub fn colors_mut(&mut self) -> &mut TileColors {
         match self {
-            KeyCfg::Metric { colors, .. } | KeyCfg::NextPage { colors, .. } |
+            KeyCfg::Metric { colors, .. } | KeyCfg::NextPage { colors, .. } | KeyCfg::PrevPage { colors, .. } | KeyCfg::NextScene { colors, .. } | KeyCfg::PrevScene { colors, .. } |
             KeyCfg::Launch { colors, .. } | KeyCfg::Hotkey { colors, .. } |
             KeyCfg::Media { colors, .. } => colors,
         }
@@ -716,17 +888,27 @@ pub enum TileAction {
     NoAction,
     NextPage,
     PrevPage,
+    NextScene,
+    PrevScene,
     Media(MediaAction),
     Hotkey {
         key: String,
         #[serde(default)]
         ctrl: bool,
         #[serde(default)]
+        rctrl: bool,
+        #[serde(default)]
         alt: bool,
+        #[serde(default)]
+        ralt: bool,
         #[serde(default)]
         shift: bool,
         #[serde(default)]
+        rshift: bool,
+        #[serde(default)]
         win: bool,
+        #[serde(default)]
+        rwin: bool,
     },
     /// Путь к exe, URL или команда вроде `taskmgr`.
     Launch {
@@ -744,25 +926,45 @@ impl TileAction {
             Self::NoAction => "Не назначено".into(),
             Self::NextPage => "Следующая страница".into(),
             Self::PrevPage => "Предыдущая страница".into(),
+            Self::NextScene => "Следующая сцена".into(),
+            Self::PrevScene => "Предыдущая сцена".into(),
             Self::Media(action) => action.label().into(),
-            Self::Hotkey { key, ctrl, alt, shift, win } => {
+            Self::Hotkey { key, ctrl, rctrl, alt, ralt, shift, rshift, win, rwin } => {
                 let mut parts = Vec::new();
                 if *ctrl {
                     parts.push("Ctrl");
                 }
+                if *rctrl {
+                    parts.push("Right Ctrl");
+                }
                 if *alt {
                     parts.push("Alt");
+                }
+                if *ralt {
+                    parts.push("Right Alt");
                 }
                 if *shift {
                     parts.push("Shift");
                 }
+                if *rshift {
+                    parts.push("Right Shift");
+                }
                 if *win {
                     parts.push("Win");
                 }
-                if key.trim().is_empty() {
-                    parts.push("…");
-                } else {
-                    parts.push(key.trim());
+                if *rwin {
+                    parts.push("Right Win");
+                }
+                let shown = match key.trim() {
+                    "" => "…",
+                    "RCtrl" => "Right Ctrl",
+                    "RAlt" => "Right Alt",
+                    "RShift" => "Right Shift",
+                    "RWin" => "Right Win",
+                    other => other,
+                };
+                if !parts.iter().any(|part| *part == shown) {
+                    parts.push(shown);
                 }
                 format!("Клавиша · {}", parts.join("+"))
             }
@@ -808,7 +1010,7 @@ impl MediaAction {
             MediaAction::Previous => "Предыдущий трек",
             MediaAction::VolumeUp => "Громкость +",
             MediaAction::VolumeDown => "Громкость −",
-            MediaAction::VolumeMute => "Выключить звук",
+            MediaAction::VolumeMute => "Вкл/Выкл звук",
         }
     }
 }
@@ -842,14 +1044,20 @@ pub enum Metric {
     CpuFreq,
     CpuMaxCore,
     CpuThreads,
+    /// Пакет CPU, ватты.
+    CpuPower,
     RamPercent,
     RamUsed,
     RamTotal,
+    /// DRAM, ватты.
+    RamPower,
     GpuTemp,
     GpuLoad,
     GpuVram,
     GpuVramPercent,
     GpuFan,
+    /// Плата целиком, ватты.
+    GpuPower,
     DiskUsed,
     DiskActivity,
     DiskUsedGb,
@@ -862,20 +1070,23 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub const ALL: [Metric; 21] = [
+    pub const ALL: [Metric; 24] = [
         Metric::CpuTemp,
         Metric::CpuLoad,
         Metric::CpuFreq,
         Metric::CpuMaxCore,
         Metric::CpuThreads,
+        Metric::CpuPower,
         Metric::RamPercent,
         Metric::RamUsed,
         Metric::RamTotal,
+        Metric::RamPower,
         Metric::GpuTemp,
         Metric::GpuLoad,
         Metric::GpuVram,
         Metric::GpuVramPercent,
         Metric::GpuFan,
+        Metric::GpuPower,
         Metric::DiskUsed,
         Metric::DiskActivity,
         Metric::DiskUsedGb,
@@ -893,14 +1104,17 @@ impl Metric {
             Metric::CpuFreq => "Частота CPU",
             Metric::CpuMaxCore => "Макс. ядро CPU",
             Metric::CpuThreads => "Потоки CPU",
+            Metric::CpuPower => "CPU, Вт",
             Metric::RamPercent => "Память, %",
             Metric::RamUsed => "Память, ГБ",
             Metric::RamTotal => "Всего памяти, ГБ",
+            Metric::RamPower => "Память, Вт",
             Metric::GpuTemp => "Температура GPU",
             Metric::GpuLoad => "Загрузка GPU",
             Metric::GpuVram => "Видеопамять",
             Metric::GpuVramPercent => "Видеопамять, %",
             Metric::GpuFan => "Вентилятор GPU",
+            Metric::GpuPower => "Видеокарта, Вт",
             Metric::DiskUsed => "Диск, %",
             Metric::DiskActivity => "Активность диска, %",
             Metric::DiskUsedGb => "Занято на диске, ГБ",
@@ -931,28 +1145,74 @@ impl Metric {
     }
 }
 
+fn monitor_key(index: u8, metric: Metric, style: Style) -> KeyCfg {
+    KeyCfg::Metric {
+        index,
+        metric,
+        style,
+        interval_ms: None,
+        battery_device: None,
+        dynamic: false,
+        battery_icon: None,
+        on_press: TileAction::Launch { path: "taskmgr".into() },
+        colors: TileColors::default(),
+    }
+}
+
+fn dynamic_mixer(index: u8) -> ZoneCfg {
+    ZoneCfg {
+        index,
+        title: "Динамический".into(),
+        metric: None,
+        style: Style::Bar,
+        app: None,
+        app_path: None,
+        dynamic: true,
+        step_percent: 5,
+        press_action: EncoderPressAction::MuteApplication,
+        tap_action: TileAction::Media(MediaAction::VolumeMute),
+        battery_device: None,
+        battery_icon: None,
+        colors: TileColors::default(),
+    }
+}
+
+fn monitoring_encoders() -> Vec<EncoderCfg> {
+    (1..=4)
+        .map(|index| EncoderCfg {
+            index,
+            sensor_index: Some(index),
+            step_percent: 5,
+            clockwise: EncoderBinding::VolumeUp,
+            counter_clockwise: EncoderBinding::VolumeDown,
+            press_action: EncoderPressAction::Media(MediaAction::PlayPause),
+        })
+        .collect()
+}
+
 impl Default for Config {
     fn default() -> Self {
-        let metric = |index, metric, style| KeyCfg::Metric {
-            index,
-            metric,
-            style,
-            interval_ms: None,
-            battery_device: None,
-            on_press: TileAction::NoAction,
-            colors: TileColors::default(),
-        };
         let keys = vec![
-            metric(1, Metric::CpuTemp, Style::Ring),
-            metric(2, Metric::CpuLoad, Style::Bar),
-            metric(3, Metric::RamPercent, Style::Bar),
-            metric(4, Metric::GpuTemp, Style::Ring),
-            metric(5, Metric::GpuLoad, Style::Bar),
-            metric(6, Metric::GpuVram, Style::Value),
-            metric(7, Metric::NetDown, Style::Value),
-            metric(8, Metric::DiskUsed, Style::Bar),
-            metric(9, Metric::Uptime, Style::Value),
-            metric(10, Metric::Clock, Style::Value),
+            monitor_key(1, Metric::CpuTemp, Style::Value),
+            monitor_key(2, Metric::CpuLoad, Style::Bar),
+            monitor_key(3, Metric::RamPercent, Style::Bar),
+            monitor_key(4, Metric::GpuTemp, Style::Value),
+            monitor_key(5, Metric::GpuLoad, Style::Bar),
+            monitor_key(6, Metric::GpuVramPercent, Style::Value),
+            monitor_key(7, Metric::CpuFreq, Style::Value),
+            monitor_key(8, Metric::DiskActivity, Style::Bar),
+            monitor_key(9, Metric::CpuMaxCore, Style::Value),
+            KeyCfg::Metric {
+                index: 10,
+                metric: Metric::DeviceBattery,
+                style: Style::Bar,
+                interval_ms: None,
+                battery_device: None,
+                dynamic: true,
+                battery_icon: None,
+                on_press: TileAction::Launch { path: "ms-settings:bluetooth".into() },
+                colors: TileColors::default(),
+            },
         ];
 
         Self {
@@ -962,13 +1222,14 @@ impl Default for Config {
             audio: AudioCfg::default(),
             app: AppCfg::default(),
             scenes: vec![Scene {
-                name: "Основная".into(),
+                name: "Мониторинг".into(),
                 pages: vec![Page {
-                    name: "Страница 1".into(),
+                    name: "1".into(),
                     keys,
-                    zones: Vec::new(),
-                    encoders: default_encoders(),
-                    ..Page::default()
+                    zones: (1..=4).map(dynamic_mixer).collect(),
+                    encoders: monitoring_encoders(),
+                    swipe_left: TileAction::Media(MediaAction::Previous),
+                    swipe_right: TileAction::Media(MediaAction::Next),
                 }],
             }],
             active_scene: 0,
@@ -1106,6 +1367,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_theme_stays_dark() {
+        let decoded: AppCfg = toml::from_str("autostart = true").unwrap();
+        assert!(decoded.autostart);
+        assert_eq!(decoded.theme, UiTheme::Dark);
+    }
+
+    #[test]
+    fn theme_survives_toml_round_trip() {
+        let mut config = Config::default();
+        assert_eq!(config.app.theme, UiTheme::Dark);
+        config.app.theme = UiTheme::Light;
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.app.theme, UiTheme::Light);
+    }
+
+    #[test]
     fn digit_color_defaults_and_survives_toml_round_trip() {
         let config = Config::default();
         assert_eq!(config.device.digit_color, [74, 158, 255]);
@@ -1158,19 +1436,19 @@ mod tests {
                 index: 1, title: "Динамический".into(), metric: None, style: Style::Value,
                 app: None, app_path: None, dynamic: true, step_percent: 5,
                 press_action: EncoderPressAction::MuteApplication,
-                tap_action: TileAction::NoAction, battery_device: None, colors: TileColors::default(),
+                tap_action: TileAction::NoAction, battery_device: None, battery_icon: None, colors: TileColors::default(),
             },
             ZoneCfg {
                 index: 2, title: "Динамический".into(), metric: None, style: Style::Value,
                 app: None, app_path: None, dynamic: true, step_percent: 5,
                 press_action: EncoderPressAction::MuteApplication,
-                tap_action: TileAction::NoAction, battery_device: None, colors: TileColors::default(),
+                tap_action: TileAction::NoAction, battery_device: None, battery_icon: None, colors: TileColors::default(),
             },
             ZoneCfg {
                 index: 3, title: "Fixed".into(), metric: None, style: Style::Value,
                 app: Some("c.exe".into()), app_path: None, dynamic: false, step_percent: 5,
                 press_action: EncoderPressAction::MuteApplication,
-                tap_action: TileAction::NoAction, battery_device: None, colors: TileColors::default(),
+                tap_action: TileAction::NoAction, battery_device: None, battery_icon: None, colors: TileColors::default(),
             },
         ];
         let sessions = [("a.exe", "A", ""), ("b.exe", "B", ""), ("c.exe", "C", ""), ("d.exe", "D", "")];
@@ -1179,6 +1457,44 @@ mod tests {
         assert_eq!(zones[0].app.as_deref(), Some("a.exe"));
         assert_eq!(zones[1].app.as_deref(), Some("d.exe"));
         assert_eq!(zones[2].app.as_deref(), Some("c.exe"));
+    }
+
+    #[test]
+    fn dynamic_battery_skips_a_device_already_shown() {
+        let mut config = Config::default();
+        let page = &mut config.scenes[0].pages[0];
+        page.keys[7] = KeyCfg::Metric {
+            index: 8,
+            metric: Metric::DeviceBattery,
+            style: Style::Bar,
+            interval_ms: None,
+            battery_device: Some("mouse".into()),
+            dynamic: false,
+            battery_icon: None,
+            on_press: TileAction::NoAction,
+            colors: TileColors::default(),
+        };
+        page.keys[8] = KeyCfg::Metric {
+            index: 9,
+            metric: Metric::DeviceBattery,
+            style: Style::Bar,
+            interval_ms: None,
+            battery_device: None,
+            dynamic: true,
+            battery_icon: Some(DeviceIcon::Mouse),
+            on_press: TileAction::NoAction,
+            colors: TileColors::default(),
+        };
+        assert!(config.resolve_dynamic_batteries(["mouse", "pad"]));
+        let page = &config.scenes[0].pages[0];
+        let shown = |index: u8| match page.keys.iter().find(|key| key.index() == index) {
+            Some(KeyCfg::Metric { battery_device, .. }) => battery_device.clone(),
+            _ => None,
+        };
+        assert_eq!(shown(8).as_deref(), Some("mouse"));
+        assert_eq!(shown(9).as_deref(), Some("pad"));
+        assert_eq!(shown(10).as_deref(), None);
+        assert!(!config.resolve_dynamic_batteries(["mouse", "pad"]));
     }
 
     #[test]

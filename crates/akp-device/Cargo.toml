@@ -1,0 +1,8 @@
+[package]
+name = "akp-device"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mirajazz.workspace = true

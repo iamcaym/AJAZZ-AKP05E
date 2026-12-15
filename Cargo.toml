@@ -1,12 +1,12 @@
-[package]
-name = "akp-deck"
+[workspace]
+members = [".", "crates/akp-core", "crates/akp-device", "crates/akp-render", "crates/akp-sensors", "crates/akp-ui"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 
-[build-dependencies]
-winres = "0.1"
-
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 mirajazz = "0.16"
 async-hid = { version = "0.5", features = ["tokio", "win32"] }
@@ -31,6 +31,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -45,6 +46,36 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[package]
+name = "akp-deck"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+winres = "0.1"
+
+[dependencies]
+akp-core = { path = "crates/akp-core" }
+akp-device = { path = "crates/akp-device" }
+akp-render = { path = "crates/akp-render" }
+akp-sensors = { path = "crates/akp-sensors" }
+akp-ui = { path = "crates/akp-ui" }
+ab_glyph.workspace = true
+anyhow.workspace = true
+async-hid.workspace = true
+eframe.workspace = true
+futures-lite.workspace = true
+image.workspace = true
+imageproc.workspace = true
+mirajazz.workspace = true
+tokio.workspace = true
+windows.workspace = true
+wry = "0.58.2"
+tao = "0.38.0"
+serde.workspace = true
+serde_json.workspace = true
+include_dir = "0.7.4"
 
 [profile.release]
 opt-level = 3

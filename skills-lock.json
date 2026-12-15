@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "native-ios-design": {
+      "commit": "1e08eb82296264562693a78a559dcfbc91b2f760",
+      "computedHash": "7576959641b20f6f86c7952814e7558cbf880369ad85cae50c26811b480b4ad2",
+      "skillPath": "skills/native-ios-design/SKILL.md",
+      "source": "yapsgg/native-ios-design",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
