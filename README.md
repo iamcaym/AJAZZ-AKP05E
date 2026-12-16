@@ -34,11 +34,9 @@ cargo build --release --bin akp-deck
 
 ## Метрики
 
-- Температура CPU: HWiNFO, затем WMI, затем уже запущенный LibreHardwareMonitor
+- Температура CPU: PawnIO, затем WMI, затем уже запущенный LibreHardwareMonitor
 - GPU: NVML. LibreHardwareMonitor читается, только если он уже открыт
 - Заряд: мыши Aurora/Sinowealth, DualSense, Bluetooth
-
-HWiNFO portable при первом запуске скачивается в `%LOCALAPPDATA%\akp-deck\hwinfo`.
 
 ## Код
 

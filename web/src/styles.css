@@ -312,8 +312,15 @@ h1 {
 .row > input[type="color"],
 .row > .switch,
 .row > .color-line,
-.row > .capture-line {
+.row > .capture-line,
+.row > .end {
   justify-self: end;
+}
+
+.end {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .capture-line {

@@ -16,6 +16,7 @@ mod actions;
 mod autostart;
 mod faces;
 mod tray;
+mod update;
 mod webview;
 
 use akp_core::config::{self, Config, KeyCfg};

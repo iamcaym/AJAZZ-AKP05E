@@ -196,7 +196,7 @@ fn ensure() {
         eprintln!("[monitor] PawnIO: {error}");
         if PREPARE_FAILS.fetch_add(1, Ordering::Relaxed) >= 2 {
             GAVE_UP.store(true, Ordering::Relaxed);
-            eprintln!("[monitor] PawnIO не скачался, температура через HWiNFO");
+            eprintln!("[monitor] PawnIO не скачался, температура через WMI");
         }
         return;
     }
@@ -207,7 +207,7 @@ fn ensure() {
     if let Err(error) = spawn_helper(&dir) {
         if error == "отменено" {
             GAVE_UP.store(true, Ordering::Relaxed);
-            eprintln!("[monitor] PawnIO: права не выданы, температура через HWiNFO");
+            eprintln!("[monitor] PawnIO: права не выданы, температура через WMI");
         } else {
             eprintln!("[monitor] PawnIO: {error}");
         }
@@ -219,13 +219,13 @@ fn ensure() {
         }
         if unsupported_marked() {
             GAVE_UP.store(true, Ordering::Relaxed);
-            eprintln!("[monitor] этот процессор модули PawnIO не читают, температура через HWiNFO");
+            eprintln!("[monitor] этот процессор модули PawnIO не читают, температура через WMI");
             return;
         }
         std::thread::sleep(Duration::from_secs(1));
         if !helper_running() {
             GAVE_UP.store(true, Ordering::Relaxed);
-            eprintln!("[monitor] PawnIO не запустился, температура через HWiNFO");
+            eprintln!("[monitor] PawnIO не запустился, температура через WMI");
             return;
         }
     }

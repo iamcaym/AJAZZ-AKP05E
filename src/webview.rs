@@ -30,6 +30,7 @@ const WINDOW_TITLE: &str = "AKP Deck — конфигурация";
 
 enum HostEvent {
     Ipc(String),
+    Reply(String),
     Wake,
     Resume,
 }
@@ -42,6 +43,8 @@ struct Cmd {
     config: Option<Value>,
     #[serde(default)]
     active_page: Option<usize>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 pub fn run(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, device: JoinHandle<()>) -> Result<()> {
@@ -53,6 +56,7 @@ pub fn run(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, device: JoinHandle
         let _ = proxy.send_event(HostEvent::Wake);
     });
     watch_resume(event_loop.create_proxy());
+    let reply_proxy = event_loop.create_proxy();
 
     let window = match WindowBuilder::new()
         .with_title(WINDOW_TITLE)
@@ -90,8 +94,22 @@ pub fn run(shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, device: JoinHandle
                 }
             }
             Event::UserEvent(HostEvent::Ipc(body)) => {
-                let answer = dispatch(&shared_loop, &body);
-                answer_script(&webview, &answer);
+                if crate::update::is_check(&body) {
+                    let proxy = reply_proxy.clone();
+                    let request = body.clone();
+                    std::thread::spawn(move || {
+                        let answer = crate::update::check_body(&request);
+                        let _ = proxy.send_event(HostEvent::Reply(answer));
+                    });
+                } else {
+                    let answer = dispatch(&shared_loop, &body);
+                    answer_script(&webview, &answer);
+                }
+            }
+            Event::UserEvent(HostEvent::Reply(body)) => {
+                if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                    answer_script(&webview, &value);
+                }
             }
             Event::UserEvent(HostEvent::Resume) => {
                 let size = window.inner_size();
@@ -182,6 +200,9 @@ fn dispatch(shared: &Arc<Mutex<Shared>>, body: &str) -> Value {
         Ok(cmd) => cmd,
         Err(error) => return json!({ "id": 0, "ok": false, "error": error.to_string() }),
     };
+    if cmd.op == "open" {
+        return crate::update::open_release(cmd.id, cmd.url.as_deref());
+    }
     let result = match cmd.op.as_str() {
         "state" => Ok(snapshot(shared, true)),
         "tick" => Ok(snapshot(shared, false)),
@@ -248,6 +269,7 @@ fn view(state: &Shared, with_config: bool) -> Value {
         "sessions": sessions_json(state),
         "mixers": serde_json::to_value(&state.config.audio.mixers).unwrap_or(Value::Null),
         "batteries": batteries_json(state),
+        "version": crate::update::VERSION,
     });
     if with_config {
         body["config"] = serde_json::to_value(&state.config).unwrap_or(Value::Null);

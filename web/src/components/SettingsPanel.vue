@@ -7,6 +7,7 @@ import FormRow from './FormRow.vue'
 const {
   config, theme, sessions, saveError, configError,
   setTheme, setNumber, setColor, toggleAutostart, askReset, toggleMixer,
+  version, updateNote, updateUrl, updateFailed, checkingUpdate, checkUpdate, openUpdate,
 } = useSession()
 
 const tab = ref('general')
@@ -93,6 +94,16 @@ function hideIcon(app) {
         <FormRow label="Автозапуск">
           <button class="switch" :class="{ on: config.app.autostart }" @click="toggleAutostart"><i></i></button>
         </FormRow>
+        <FormRow label="Версия">
+          <span class="end">{{ version }}</span>
+        </FormRow>
+        <FormRow label="Обновления">
+          <span class="end">
+            <button type="button" :disabled="checkingUpdate" @click="checkUpdate">{{ checkingUpdate ? 'Проверка' : 'Проверить обновления' }}</button>
+            <button v-if="updateUrl" type="button" @click="openUpdate">Открыть</button>
+          </span>
+        </FormRow>
+        <p v-if="updateNote" :class="updateFailed ? 'error' : 'note'">{{ updateNote }}</p>
         <FormRow label="Опрос, мс">
           <input type="number" min="250" max="10000" :value="config.monitor.interval_ms" @change="setNumber('interval', $event.target.value, 250, 10000)" />
         </FormRow>

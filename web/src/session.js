@@ -38,6 +38,11 @@ function createSession() {
   const undoStack = []
   const undoCount = ref(0)
 
+  const version = ref('0.1.0')
+  const updateNote = ref('')
+  const updateUrl = ref('')
+  const updateFailed = ref(false)
+  const checkingUpdate = ref(false)
   const theme = computed(() => config.value?.app?.theme === 'light' ? 'light' : 'dark')
   const scene = computed(() => {
     const scenes = config.value?.scenes || []
@@ -72,6 +77,7 @@ function createSession() {
     if (!state) return
     status.value = state.status || ''
     configError.value = state.config_error || ''
+    if (state.version) version.value = state.version
     if (!replace) return
     if (state.config) config.value = state.config
     revision.value = state.revision || 0
@@ -477,6 +483,35 @@ function createSession() {
     edit(() => { config.value.app.autostart = !config.value.app.autostart })
   }
 
+  async function checkUpdate() {
+    checkingUpdate.value = true
+    updateNote.value = ''
+    updateUrl.value = ''
+    updateFailed.value = false
+    const msg = await call('update')
+    checkingUpdate.value = false
+    if (!msg.ok || !msg.update) {
+      updateFailed.value = true
+      updateNote.value = msg.error || 'не удалось проверить обновления'
+      return
+    }
+    if (msg.update.newer) {
+      updateNote.value = `Доступна версия ${msg.update.latest}`
+      updateUrl.value = msg.update.url || ''
+    } else {
+      updateNote.value = 'Установлена последняя версия'
+    }
+  }
+
+  async function openUpdate() {
+    if (!updateUrl.value) return
+    const msg = await call('open', { url: updateUrl.value })
+    if (!msg.ok) {
+      updateFailed.value = true
+      updateNote.value = msg.error || 'не удалось открыть страницу'
+    }
+  }
+
   function setNumber(path, value, min, max) {
     const number = Math.min(max, Math.max(min, Number(value) || 0))
     edit(() => {
@@ -640,6 +675,7 @@ function createSession() {
 
   return {
     config, pageIndex, status, configError, saveError, settingsOpen, selected, confirm, dirty, faces,
+    version, updateNote, updateUrl, updateFailed, checkingUpdate, checkUpdate, openUpdate,
     sessions, batteries, menu, rename, undoCount, theme, scene, inspectorOpen,
     keyAt, zoneAt, encoderAt,
     undo, toggleSettings, selectScene, addScene, selectPage, addPage, renameScene, openCell,

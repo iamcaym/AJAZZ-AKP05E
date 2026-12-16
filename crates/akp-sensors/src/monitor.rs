@@ -3,7 +3,8 @@
 //! CPU/RAM/диск/сеть — `sysinfo`. GPU: NVML (NVIDIA), иначе LibreHardwareMonitor
 //! (только если уже запущен — сами LHM не поднимаем).
 //! Температура CPU: PawnIO (официальные модули Intel/AMD), если драйвер
-//! поставить не удалось - HWiNFO, затем WMI / уже работающий LHM.
+//! поставить не удалось - WMI / уже работающий LHM. Уже запущенный чужой
+//! HWiNFO читаем, свою копию не ставим.
 
 #[path = "hwinfo.rs"]
 mod hwinfo;
@@ -201,7 +202,7 @@ impl Monitor {
             Ok(c) => {
                 if (&c).into_iter().next().is_none() {
                     println!(
-                        "[monitor] системные датчики температуры пусты; CPU temp через HWiNFO"
+                        "[monitor] системные датчики температуры пусты; CPU temp через WMI"
                     );
                     None
                 } else {
@@ -214,9 +215,9 @@ impl Monitor {
                     }
                     // На Windows sysinfo часто даёт только «Computer» (ACPI zone),
                     // это не CPU. Оставляем список, но cpu_temp() берёт только
-                    // явно процессорные подписи; иначе идём в LHM/HWiNFO.
+                    // явно процессорные подписи; иначе идём в WMI / LHM.
                     if !(&c).into_iter().any(|comp| is_cpu_label(comp.label())) {
-                        println!("[monitor] среди системных датчиков нет подписи CPU, ждём HWiNFO");
+                        println!("[monitor] среди системных датчиков нет подписи CPU, берём WMI");
                     }
                     Some(c)
                 }
@@ -252,7 +253,8 @@ impl Monitor {
             }
         }
 
-        // PawnIO в фоне. HWiNFO поднимается только если драйвер недоступен.
+        // PawnIO в фоне. Свою копию HWiNFO не запускаем и убираем, если осталась.
+        hwinfo::stop_installed();
         pawnio::request_ensure();
 
         Ok(Self {
@@ -563,17 +565,15 @@ fn is_cpu_label(label: &str) -> bool {
         || label.contains("zenpower")
 }
 
-/// Внешние источники CPU temp: PawnIO, иначе HWiNFO, затем WMI / уже работающий LHM.
+/// Внешние источники CPU temp: PawnIO, затем WMI / уже работающий LHM.
+/// Уже запущенный HWiNFO читаем, но не запускаем и не перезапускаем.
 fn external_cpu_temp() -> Option<f32> {
     if let Some(temp) = pawnio::read_cached() {
         return Some(temp);
     }
     if pawnio::failed() {
-        if let Some(temp) = hwinfo_cpu_temp() {
-            return Some(temp);
-        }
-        hwinfo::request_ensure();
-        return hardware_monitor_cpu_temp()
+        return hwinfo_cpu_temp()
+            .or_else(|| hardware_monitor_cpu_temp())
             .or_else(|| lhm_http::cpu_temp_if_running(select_cpu_temperature));
     }
     pawnio::request_ensure();

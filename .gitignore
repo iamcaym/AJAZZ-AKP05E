@@ -28,12 +28,8 @@ BETA_PLAN.md
 SPEC.md
 notes/
 
-# Отдельные тесты и пробы (локально)
+# Отдельные тесты (локально)
 /tests/
-src/bin/probe.rs
-src/bin/preview.rs
-src/bin/ui-preview.rs
-src/bin/diag.rs
 
 # Секреты / локальный env
 .env

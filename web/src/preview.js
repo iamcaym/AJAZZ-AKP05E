@@ -13,6 +13,7 @@ function key(index, metric, style) {
 export const previewState = {
   active_page: 0,
   status: 'превью в браузере',
+  version: '0.1.0',
   config_error: null,
   revision: 1,
   sessions: [
